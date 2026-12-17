@@ -28,6 +28,8 @@ function Thumbnail({ slug }: { slug: string }) {
   switch (slug) {
     case "power-washer":
       return <WasherThumb />;
+    case "car-wash":
+      return <CarWashThumb />;
     default:
       return <div className="h-full w-full bg-neutral-200" />;
   }
@@ -56,6 +58,43 @@ function WasherThumb() {
         <circle cx="300" cy="230" r="70" fill="#4a4a2e" opacity={0.4} />
       </g>
       <path d="M60 300 C120 200 180 240 230 150 C270 80 330 110 400 40" fill="none" stroke="#fff" strokeOpacity={0.35} strokeWidth={10} strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function CarWashThumb() {
+  const body = "M40 150 Q40 132 62 130 L112 128 Q140 78 180 74 L250 74 Q282 78 304 128 L344 132 Q362 136 362 156 L362 196 L40 196 Z";
+  return (
+    <svg viewBox="0 0 400 300" className="h-full w-full" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="carwash-paint" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#5a88c9" />
+          <stop offset="1" stopColor="#1f3f6e" />
+        </linearGradient>
+        <clipPath id="carwash-dirty">
+          <rect x="0" y="0" width="215" height="300" />
+        </clipPath>
+      </defs>
+      <rect width="400" height="300" fill="#8d8a84" />
+      <ellipse cx="200" cy="232" rx="180" ry="14" fill="#000" opacity={0.3} />
+      <path d={body} fill="url(#carwash-paint)" />
+      <path d="M124 128 Q148 88 182 86 L206 86 L206 128 Z M216 128 L216 86 L248 86 Q272 90 290 128 Z" fill="#1d2228" />
+      <path d="M150 104 L230 86" stroke="#fff" strokeOpacity={0.25} strokeWidth={8} strokeLinecap="round" />
+      <rect x="40" y="186" width="322" height="10" fill="#2a2a2a" />
+      {[110, 296].map((cx) => (
+        <g key={cx}>
+          <circle cx={cx} cy={198} r={32} fill="#151515" />
+          <circle cx={cx} cy={198} r={18} fill="#c9cdd1" />
+        </g>
+      ))}
+      <g clipPath="url(#carwash-dirty)">
+        <path d={body} fill="#6b5d48" opacity={0.85} />
+        <circle cx="110" cy="198" r="32" fill="#4a3a28" opacity={0.7} />
+        <circle cx="90" cy="178" r="26" fill="#3b2f22" opacity={0.6} />
+      </g>
+      <circle cx="248" cy="120" r="16" fill="#fff" opacity={0.9} />
+      <circle cx="266" cy="138" r="11" fill="#fff" opacity={0.85} />
+      <circle cx="236" cy="146" r="9" fill="#fff" opacity={0.8} />
     </svg>
   );
 }

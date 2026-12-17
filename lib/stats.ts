@@ -4,10 +4,11 @@ import { useSyncExternalStore } from "react";
 
 export type Stats = {
   washer: { areaCleaned: number; surfaces: number };
+  carwash: { areaCleaned: number; cars: number };
   totalSeconds: number;
 };
 
-export type GameStatsKey = "washer";
+export type GameStatsKey = "washer" | "carwash";
 
 const KEY = "boring.stats.v1";
 const FLUSH_MS = 2000;
@@ -17,6 +18,7 @@ export const PX_PER_METER = 220;
 
 const empty = (): Stats => ({
   washer: { areaCleaned: 0, surfaces: 0 },
+  carwash: { areaCleaned: 0, cars: 0 },
   totalSeconds: 0,
 });
 
@@ -33,6 +35,7 @@ function read(): Stats {
       const parsed = JSON.parse(raw) as Partial<Stats>;
       cache = {
         washer: { ...base.washer, ...parsed.washer },
+        carwash: { ...base.carwash, ...parsed.carwash },
         totalSeconds: parsed.totalSeconds ?? 0,
       };
       return cache;

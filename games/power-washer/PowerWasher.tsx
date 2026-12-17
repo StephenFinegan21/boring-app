@@ -4,12 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import { GameShell, ShellButton } from "@/components/GameShell";
 import { useCanvas } from "@/lib/useCanvas";
 import { usePointerStroke } from "@/lib/usePointerStroke";
-import { type Nozzle, NOZZLES, PowerWasherEngine, type Surface, type Tool } from "./engine";
+import { GROUND_SURFACES, type Nozzle, NOZZLES, PowerWasherEngine, type Surface, type Tool } from "./engine";
 
 const DONE_TITLES: Record<Surface, string> = {
   brick: "Bricks: spotless.",
   decking: "Decking: like new.",
   paving: "Paving: pristine.",
+  car: "Car: showroom shine.",
 };
 
 const NOZZLE_LABELS: Record<Nozzle, string> = { small: "S", medium: "M", large: "L" };
@@ -25,13 +26,26 @@ const iconProps = {
 } as const;
 
 export default function PowerWasher() {
+  return <WasherGame title="Power Washer" surfaces={GROUND_SURFACES} statsKey="washer" noun="surface" />;
+}
+
+type WasherGameProps = {
+  title: string;
+  surfaces: Surface[];
+  statsKey: "washer" | "carwash";
+  /** Used in "New surface" / "Next surface". */
+  noun: string;
+};
+
+export function WasherGame({ title, surfaces, statsKey, noun }: WasherGameProps) {
   const [progress, setProgress] = useState(0);
   const [doneSurface, setDoneSurface] = useState<Surface | null>(null);
   const [nozzle, setNozzle] = useState<Nozzle>("medium");
   const [tool, setTool] = useState<Tool>("water");
   const engineRef = useRef<PowerWasherEngine | null>(null);
 
-  const engine = () => (engineRef.current ??= new PowerWasherEngine({ onProgress: setProgress, onComplete: setDoneSurface }));
+  const engine = () =>
+    (engineRef.current ??= new PowerWasherEngine({ surfaces, statsKey, onProgress: setProgress, onComplete: setDoneSurface }));
 
   const canvasRef = useCanvas({
     onResize: (size) => engine().resize(size),
@@ -56,8 +70,8 @@ export default function PowerWasher() {
     [],
   );
 
-  useEffect(() => engine().setNozzle(nozzle), [nozzle]);
-  useEffect(() => engine().setTool(tool), [tool]);
+  useEffect(() => engineRef.current?.setNozzle(nozzle), [nozzle]);
+  useEffect(() => engineRef.current?.setTool(tool), [tool]);
 
   const nozzleIndex = NOZZLES.indexOf(nozzle);
   const stepNozzle = (delta: number) =>
@@ -83,12 +97,12 @@ export default function PowerWasher() {
 
   return (
     <GameShell
-      title="Power Washer"
+      title={title}
       progress={progress}
-      hint="Drag to spray (or tap Space). [ ] change nozzle, Q swaps water and soap. Soap loosens stubborn dirt."
+      hint="Drag to spray (or tap Space). [ ] change nozzle, Q swaps water and soap. Heavy stains need soap to fully lift."
       onNew={next}
-      newLabel="New surface"
-      completion={doneSurface ? { title: DONE_TITLES[doneSurface], subtitle: "Not a speck left.", action: "Next surface" } : null}
+      newLabel={`New ${noun}`}
+      completion={doneSurface ? { title: DONE_TITLES[doneSurface], subtitle: "Not a speck left.", action: `Next ${noun}` } : null}
       actions={
         <>
           <ShellButton onClick={toggleTool} label={tool === "water" ? "Water" : "Soap"}>

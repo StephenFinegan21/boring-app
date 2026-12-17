@@ -7,7 +7,7 @@ import { addStat, PX_PER_METER } from "@/lib/stats";
 import { type CanvasSize, createLayer, type Layer, resizeLayer } from "@/lib/useCanvas";
 import type { Point } from "@/lib/usePointerStroke";
 
-export type Surface = "brick" | "decking" | "paving";
+export type Surface = "brick" | "decking" | "paving" | "car";
 export type Nozzle = "small" | "medium" | "large";
 export type Tool = "water" | "soap";
 
@@ -15,13 +15,19 @@ export const NOZZLES: Nozzle[] = ["small", "medium", "large"];
 const NOZZLE_SCALE: Record<Nozzle, number> = { small: 0.6, medium: 1, large: 1.6 };
 const SOAP_CELL = 16;
 
-const SURFACES: Surface[] = ["brick", "decking", "paving"];
-const COMPLETE_AT = 0.97;
+export const GROUND_SURFACES: Surface[] = ["brick", "decking", "paving"];
+const RESIDUE_PROGRESS_CAP = 0.99;
+/** Below this combined alpha a cell counts as clean; fainter film is effectively invisible. */
+const CLEAN_ALPHA = 0.14;
+const HINT_FROM = 0.85;
+const HINT_AFTER = 2.5;
 const FADE_SECONDS = 0.8;
 const SPARKLE_SECONDS = 1.6;
 const TAU = Math.PI * 2;
 
-type Callbacks = {
+type Options = {
+  surfaces: Surface[];
+  statsKey: "washer" | "carwash";
   onProgress: (p: number) => void;
   onComplete: (surface: Surface) => void;
 };
@@ -31,11 +37,13 @@ type Sparkle = { x: number; y: number; delay: number; size: number; rotation: nu
 export class PowerWasherEngine {
   private size: CanvasSize = { width: 0, height: 0, dpr: 1 };
   private seed = randomSeed();
-  private surface: Surface = pick(Math.random, SURFACES);
+  private surface: Surface;
   private clean: Layer | null = null;
   private grime: Layer | null = null;
   private stubborn: Layer | null = null;
-  private sampler = new CoverageSampler();
+  /** Residue under the stubborn stains that only soapy water can lift. */
+  private ingrained: Layer | null = null;
+  private sampler = new CoverageSampler(192, 120);
   private particles = new Particles(700);
 
   private progress = 0;
@@ -45,8 +53,15 @@ export class PowerWasherEngine {
   private sparkleT = -1;
   private sparkles: Sparkle[] = [];
   private done = false;
+  private dirtyCells: number[] = [];
+  private residueCells: number[] = [];
+  private stuckT = 0;
+  private hintAlpha = 0;
 
   private foam: Layer | null = null;
+  /** Where dirt can be, for surfaces that don't fill the screen. */
+  private mask: Layer | null = null;
+  private maskFill = 1;
   private soapGrid = new Float32Array(0);
   private soapCols = 0;
   private soapRows = 0;
@@ -61,7 +76,9 @@ export class PowerWasherEngine {
   private hiss = new NoiseVoice("bandpass", 2200, 0.6);
   private rumble = new NoiseVoice("lowpass", 260, 0.7);
 
-  constructor(private cb: Callbacks) {}
+  constructor(private cb: Options) {
+    this.surface = pick(Math.random, cb.surfaces);
+  }
 
   private get radius() {
     return clamp(Math.min(this.size.width, this.size.height) * 0.05, 20, 42) * NOZZLE_SCALE[this.nozzleSize];
@@ -81,15 +98,41 @@ export class PowerWasherEngine {
 
   resize(size: CanvasSize) {
     this.size = size;
-    if (!this.clean || !this.grime || !this.stubborn || !this.foam) {
+    if (!this.clean || !this.grime || !this.stubborn || !this.ingrained || !this.foam) {
       this.build();
       return;
     }
     this.clean = this.paintSurface();
+    this.paintMask();
     this.grime = resizeLayer(this.grime, size);
     this.stubborn = resizeLayer(this.stubborn, size);
+    this.ingrained = resizeLayer(this.ingrained, size);
     this.foam = resizeLayer(this.foam, size);
+    this.clipToMask(this.grime.ctx);
+    this.clipToMask(this.stubborn.ctx);
+    this.clipToMask(this.ingrained.ctx);
     this.resizeSoapGrid();
+  }
+
+  private paintMask() {
+    if (this.surface !== "car") {
+      this.mask = null;
+      this.maskFill = 1;
+      return;
+    }
+    this.mask = createLayer(this.size);
+    this.mask.ctx.fillStyle = "#000";
+    this.mask.ctx.fill(carSilhouette(carGeometry(this.size.width, this.size.height)));
+    this.maskFill = this.sampler.fill(this.mask.canvas);
+  }
+
+  private clipToMask(ctx: CanvasRenderingContext2D) {
+    if (!this.mask) return;
+    const { width: w, height: h } = this.size;
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.drawImage(this.mask.canvas, 0, 0, w, h);
+    ctx.restore();
   }
 
   private resizeSoapGrid() {
@@ -112,19 +155,28 @@ export class PowerWasherEngine {
 
   newLevel() {
     this.seed = randomSeed();
-    const others = SURFACES.filter((s) => s !== this.surface);
-    this.surface = pick(Math.random, others);
+    const others = this.cb.surfaces.filter((s) => s !== this.surface);
+    this.surface = pick(Math.random, others.length ? others : this.cb.surfaces);
     this.build();
   }
 
   private build() {
     this.clean = this.paintSurface();
+    this.paintMask();
     this.grime = this.paintGrime();
     this.stubborn = this.paintStains();
+    this.ingrained = this.paintIngrained(this.stubborn);
+    this.clipToMask(this.grime.ctx);
+    this.clipToMask(this.stubborn.ctx);
+    this.clipToMask(this.ingrained.ctx);
     this.foam = createLayer(this.size);
     this.soapGrid = new Float32Array(0);
     this.resizeSoapGrid();
     this.progress = 0;
+    this.dirtyCells = [];
+    this.residueCells = [];
+    this.stuckT = 0;
+    this.hintAlpha = 0;
     this.fadeT = -1;
     this.sparkleT = -1;
     this.done = false;
@@ -207,7 +259,7 @@ export class PowerWasherEngine {
   }
 
   private sprayWater(p: Point, strength: number) {
-    if (!this.grime || !this.stubborn || !this.foam) return;
+    if (!this.grime || !this.stubborn || !this.ingrained || !this.foam) return;
     const r = this.radius;
     let soap = 0;
     let cells = 0;
@@ -219,6 +271,7 @@ export class PowerWasherEngine {
     this.erase(this.grime.ctx, p, r, Math.min(1, 0.4 * strength * (1 + s)));
     this.erase(this.stubborn.ctx, p, r * 0.9, Math.min(1, 0.075 * strength * (1 + 3 * s)));
     if (s > 0) {
+      this.erase(this.ingrained.ctx, p, r * 0.9, Math.min(1, 0.9 * strength * Math.min(1, s * 4)));
       this.eachSoapCell(p, r, (i, f) => {
         this.soapGrid[i] = Math.max(0, this.soapGrid[i] - 0.15 * strength * (0.4 + f));
       });
@@ -259,7 +312,7 @@ export class PowerWasherEngine {
 
   frame(ctx: CanvasRenderingContext2D, dt: number) {
     const { width: w, height: h } = this.size;
-    if (!this.clean || !this.grime || !this.stubborn || !this.foam) return;
+    if (!this.clean || !this.grime || !this.stubborn || !this.ingrained || !this.foam) return;
 
     if (this.spraying && this.nozzle) {
       this.spray(this.nozzle, dt * 8);
@@ -271,6 +324,7 @@ export class PowerWasherEngine {
     if (!this.done) {
       ctx.globalAlpha = this.fadeT >= 0 ? Math.max(0, 1 - this.fadeT / FADE_SECONDS) : 1;
       ctx.drawImage(this.grime.canvas, 0, 0, w, h);
+      ctx.drawImage(this.ingrained.canvas, 0, 0, w, h);
       ctx.drawImage(this.stubborn.canvas, 0, 0, w, h);
       ctx.drawImage(this.foam.canvas, 0, 0, w, h);
       ctx.globalAlpha = 1;
@@ -285,6 +339,8 @@ export class PowerWasherEngine {
       }
     }
 
+    this.stuckT += dt;
+    this.drawHints(ctx, dt);
     this.particles.update(dt);
     this.particles.draw(ctx);
     this.drawSparkle(ctx, dt);
@@ -312,18 +368,56 @@ export class PowerWasherEngine {
   }
 
   private measure() {
-    const p = this.sampler.measure([this.grime!.canvas, this.stubborn!.canvas]);
+    const mask = this.mask?.canvas;
+    this.residueCells = [];
+    this.dirtyCells = [];
+    this.sampler.measure([this.ingrained!.canvas], CLEAN_ALPHA, mask, this.residueCells);
+    const layers = [this.grime!.canvas, this.stubborn!.canvas, this.ingrained!.canvas];
+    let p = this.sampler.measure(layers, CLEAN_ALPHA, mask, this.dirtyCells);
+    if (this.residueCells.length) p = Math.min(p, RESIDUE_PROGRESS_CAP);
+    else if (this.dirtyCells.length) p = Math.min(p, 0.999);
     if (p > this.progress) {
       this.addArea(p - this.progress);
       this.progress = p;
       this.cb.onProgress(p);
+      this.stuckT = 0;
     }
-    if (p >= COMPLETE_AT) this.finish();
+    if (!this.dirtyCells.length) this.finish();
+  }
+
+  /** Once progress stalls near the end, gently pulse the spots that are still dirty. */
+  private drawHints(ctx: CanvasRenderingContext2D, dt: number) {
+    const show = this.active && this.progress >= HINT_FROM && this.stuckT >= HINT_AFTER;
+    this.hintAlpha = clamp(this.hintAlpha + (show ? dt : -dt * 3) / 0.6, 0, 1);
+    if (this.hintAlpha <= 0) return;
+    const { width: w, height: h } = this.size;
+    const { cols, rows } = this.sampler;
+    const cw = w / cols;
+    const ch = h / rows;
+    const pulse = this.hintAlpha * (0.55 + 0.45 * Math.sin(this.stuckT * 4));
+    const residue = new Set(this.residueCells);
+    const groups = [
+      { cells: this.dirtyCells.filter((i) => !residue.has(i)), color: "255,236,150" },
+      { cells: this.residueCells, color: "143,208,255" },
+    ];
+    for (const { cells, color } of groups) {
+      if (!cells.length) continue;
+      const path = new Path2D();
+      const r = Math.max(cw, ch) * 1.4;
+      for (const i of cells) {
+        const x = ((i % cols) + 0.5) * cw;
+        const y = (Math.floor(i / cols) + 0.5) * ch;
+        path.moveTo(x + r, y);
+        path.arc(x, y, r, 0, TAU);
+      }
+      ctx.fillStyle = `rgba(${color},${0.35 * pulse})`;
+      ctx.fill(path);
+    }
   }
 
   private addArea(fraction: number) {
     const { width, height } = this.size;
-    addStat("washer", "areaCleaned", (fraction * width * height) / PX_PER_METER ** 2);
+    addStat(this.cb.statsKey, "areaCleaned", (fraction * this.maskFill * width * height) / PX_PER_METER ** 2);
   }
 
   private finish() {
@@ -332,7 +426,8 @@ export class PowerWasherEngine {
     this.cb.onProgress(1);
     this.fadeT = 0;
     this.spraying = false;
-    addStat("washer", "surfaces", 1);
+    if (this.cb.statsKey === "carwash") addStat("carwash", "cars", 1);
+    else addStat("washer", "surfaces", 1);
     chime();
     buzz([15, 60, 25]);
   }
@@ -340,9 +435,10 @@ export class PowerWasherEngine {
   private startSparkle() {
     const { width: w, height: h } = this.size;
     this.sparkleT = 0;
-    this.sparkles = Array.from({ length: Math.round(clamp((w * h) / 30000, 14, 40)) }, () => ({
-      x: Math.random() * w,
-      y: Math.random() * h,
+    const area = this.surface === "car" ? carGeometry(w, h) : { x: 0, y: 0, w, h };
+    this.sparkles = Array.from({ length: Math.round(clamp((area.w * area.h) / 30000, 14, 40)) }, () => ({
+      x: area.x + Math.random() * area.w,
+      y: area.y + Math.random() * area.h * 0.8,
       delay: Math.random() * 1.1,
       size: range(Math.random, 6, 16),
       rotation: Math.random() * TAU,
@@ -487,6 +583,7 @@ export class PowerWasherEngine {
     const { width: w, height: h } = this.size;
     if (this.surface === "brick") paintBrick(ctx, w, h, rng);
     else if (this.surface === "decking") paintDecking(ctx, w, h, rng);
+    else if (this.surface === "car") paintCar(ctx, w, h, rng);
     else paintPaving(ctx, w, h, rng);
     for (let i = 0; i < (w * h) / 50; i++) {
       ctx.fillStyle = rng() < 0.5 ? "rgba(0,0,0,0.07)" : "rgba(255,255,255,0.07)";
@@ -503,7 +600,7 @@ export class PowerWasherEngine {
     const palette = GRIME[this.surface];
 
     ctx.fillStyle = palette[0];
-    ctx.globalAlpha = 0.9;
+    ctx.globalAlpha = this.surface === "car" ? 0.78 : 0.9;
     ctx.fillRect(0, 0, w, h);
     ctx.globalAlpha = 1;
 
@@ -545,17 +642,33 @@ export class PowerWasherEngine {
     return layer;
   }
 
+  /** A darker ghost of the stains, left behind when they're rinsed without soap. */
+  private paintIngrained(stains: Layer): Layer {
+    const layer = createLayer(this.size);
+    const { ctx } = layer;
+    const { width: w, height: h } = this.size;
+    ctx.globalAlpha = 0.6;
+    ctx.drawImage(stains.canvas, 0, 0, w, h);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-atop";
+    ctx.fillStyle = "rgba(22,18,10,0.45)";
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = "source-over";
+    return layer;
+  }
+
   private paintStains(): Layer {
     const layer = createLayer(this.size);
     const rng = mulberry32(this.seed + 13);
     const { ctx } = layer;
     const { width: w, height: h } = this.size;
+    const car = this.surface === "car" ? carGeometry(w, h) : null;
     const clusters = Math.round(range(rng, 3, 7));
-    const colors = this.surface === "paving" ? ["#2f3a1c", "#3d4a24", "#26261c"] : ["#26231a", "#332e22", "#3d4a24"];
+    const colors = STAIN_COLORS[this.surface] ?? ["#26231a", "#332e22", "#3d4a24"];
     for (let c = 0; c < clusters; c++) {
-      const cx = rng() * w;
-      const cy = rng() * h;
-      const spread = range(rng, 40, 140);
+      const cx = car ? car.x + rng() * car.w : rng() * w;
+      const cy = car ? car.y + range(rng, 0.45, 1) * car.h : rng() * h;
+      const spread = car ? range(rng, 25, 80) : range(rng, 40, 140);
       for (let i = 0; i < 24; i++) {
         const a = rng() * TAU;
         const d = rng() * spread;
@@ -578,7 +691,165 @@ const GRIME: Record<Surface, string[]> = {
   brick: ["#4b4535", "#5a5240", "#3e3a2c", "#47452f"],
   decking: ["#4d5038", "#5c5a44", "#40432f", "#555038"],
   paving: ["#3f4433", "#4e5340", "#575343", "#363b2c"],
+  car: ["#6b5d48", "#7a6a52", "#5c5040", "#857560"],
 };
+
+const STAIN_COLORS: Partial<Record<Surface, string[]>> = {
+  paving: ["#2f3a1c", "#3d4a24", "#26261c"],
+  car: ["#3b2f22", "#4a3a28", "#2e251b"],
+};
+
+type CarGeometry = { x: number; y: number; w: number; h: number };
+
+/** Side-on car bounding box, centred and sat on the driveway. */
+function carGeometry(width: number, height: number): CarGeometry {
+  const w = Math.min(width * 0.84, height * 0.78 * 2.6);
+  const h = w / 2.6;
+  return { x: (width - w) / 2, y: height * 0.52 - h * 0.45, w, h };
+}
+
+const wheelCentres = ({ x, y, w, h }: CarGeometry) => [
+  { x: x + w * 0.2, y: y + h * 0.82 },
+  { x: x + w * 0.8, y: y + h * 0.82 },
+];
+
+/** Everything that can get dirty: body, cabin and wheels. */
+function carSilhouette(g: CarGeometry): Path2D {
+  const { x, y, w, h } = g;
+  const path = new Path2D();
+  path.roundRect(x, y + h * 0.4, w, h * 0.42, [h * 0.14, h * 0.2, h * 0.08, h * 0.08]);
+  path.moveTo(x + w * 0.15, y + h * 0.44);
+  path.quadraticCurveTo(x + w * 0.27, y + h * 0.04, x + w * 0.38, y + h * 0.02);
+  path.lineTo(x + w * 0.64, y + h * 0.02);
+  path.quadraticCurveTo(x + w * 0.73, y + h * 0.04, x + w * 0.84, y + h * 0.42);
+  path.closePath();
+  path.rect(x + w * 0.004, y + h * 0.44, w * 0.03, h * 0.1);
+  path.rect(x + w * 0.955, y + h * 0.46, w * 0.04, h * 0.08);
+  path.rect(x + w * 0.01, y + h * 0.74, w * 0.98, h * 0.08);
+  for (const c of wheelCentres(g)) {
+    path.moveTo(c.x + h * 0.2, c.y);
+    path.arc(c.x, c.y, h * 0.2, 0, TAU);
+  }
+  return path;
+}
+
+function paintCar(ctx: CanvasRenderingContext2D, w: number, h: number, rng: Rng) {
+  const g = carGeometry(w, h);
+  const paint = pick(rng, [
+    ["#c23b32", "#e0675d", "#8e2620"],
+    ["#2f5d9e", "#5a88c9", "#1f3f6e"],
+    ["#e9e9e6", "#ffffff", "#b9bab6"],
+    ["#a7adb3", "#d3d8dc", "#7b8187"],
+    ["#2f6b4a", "#4f9470", "#1f4a33"],
+    ["#e0a92c", "#f2cb6b", "#a97a16"],
+  ]);
+  const [base, light, dark] = paint;
+
+  const ground = ctx.createLinearGradient(0, 0, 0, h);
+  ground.addColorStop(0, "#8d8a84");
+  ground.addColorStop(1, "#6f6c66");
+  ctx.fillStyle = ground;
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < (w * h) / 60; i++) {
+    ctx.fillStyle = rng() < 0.5 ? "rgba(0,0,0,0.12)" : "rgba(255,255,255,0.1)";
+    const d = range(rng, 1, 2.5);
+    ctx.fillRect(rng() * w, rng() * h, d, d);
+  }
+
+  const groundY = g.y + g.h * 1.02;
+  const shadow = ctx.createRadialGradient(w / 2, groundY, 0, w / 2, groundY, g.w * 0.6);
+  shadow.addColorStop(0, "rgba(0,0,0,0.45)");
+  shadow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.save();
+  ctx.translate(w / 2, groundY);
+  ctx.scale(1, 0.12);
+  ctx.translate(-w / 2, -groundY);
+  ctx.fillStyle = shadow;
+  ctx.beginPath();
+  ctx.arc(w / 2, groundY, g.w * 0.6, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+
+  const { x, y, w: cw, h: ch } = g;
+  const body = ctx.createLinearGradient(0, y, 0, y + ch * 0.82);
+  body.addColorStop(0, light);
+  body.addColorStop(0.45, base);
+  body.addColorStop(1, dark);
+  ctx.fillStyle = body;
+  ctx.fill(carSilhouette(g));
+
+  ctx.fillStyle = "#1d2228";
+  ctx.beginPath();
+  ctx.moveTo(x + cw * 0.2, y + ch * 0.4);
+  ctx.quadraticCurveTo(x + cw * 0.29, y + ch * 0.1, x + cw * 0.39, y + ch * 0.08);
+  ctx.lineTo(x + cw * 0.5, y + ch * 0.08);
+  ctx.lineTo(x + cw * 0.5, y + ch * 0.4);
+  ctx.closePath();
+  ctx.moveTo(x + cw * 0.53, y + ch * 0.08);
+  ctx.lineTo(x + cw * 0.63, y + ch * 0.08);
+  ctx.quadraticCurveTo(x + cw * 0.7, y + ch * 0.1, x + cw * 0.78, y + ch * 0.4);
+  ctx.lineTo(x + cw * 0.53, y + ch * 0.4);
+  ctx.closePath();
+  ctx.fill();
+
+  const glare = ctx.createLinearGradient(x + cw * 0.3, y, x + cw * 0.6, y + ch * 0.4);
+  glare.addColorStop(0, "rgba(255,255,255,0.28)");
+  glare.addColorStop(0.5, "rgba(255,255,255,0.05)");
+  glare.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = glare;
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(0,0,0,0.25)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (const dx of [0.515, 0.8]) {
+    ctx.moveTo(x + cw * dx, y + ch * (dx > 0.7 ? 0.44 : 0.1));
+    ctx.lineTo(x + cw * dx, y + ch * 0.78);
+  }
+  ctx.moveTo(x + cw * 0.22, y + ch * 0.44);
+  ctx.lineTo(x + cw * 0.22, y + ch * 0.78);
+  ctx.moveTo(x + cw * 0.02, y + ch * 0.6);
+  ctx.lineTo(x + cw * 0.98, y + ch * 0.6);
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  for (const dx of [0.42, 0.7]) ctx.fillRect(x + cw * dx, y + ch * 0.5, cw * 0.05, ch * 0.03);
+
+  ctx.fillStyle = "#fff4c8";
+  ctx.beginPath();
+  ctx.roundRect(x + cw * 0.955, y + ch * 0.46, cw * 0.04, ch * 0.08, 3);
+  ctx.fill();
+  ctx.fillStyle = "#d83a2e";
+  ctx.beginPath();
+  ctx.roundRect(x + cw * 0.004, y + ch * 0.44, cw * 0.03, ch * 0.1, 3);
+  ctx.fill();
+
+  ctx.fillStyle = "#2a2a2a";
+  ctx.fillRect(x + cw * 0.01, y + ch * 0.74, cw * 0.98, ch * 0.08);
+
+  for (const c of wheelCentres(g)) {
+    ctx.fillStyle = "#151515";
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, ch * 0.2, 0, TAU);
+    ctx.fill();
+    const rim = ctx.createRadialGradient(c.x - ch * 0.03, c.y - ch * 0.03, 0, c.x, c.y, ch * 0.12);
+    rim.addColorStop(0, "#f2f2f2");
+    rim.addColorStop(1, "#8d9196");
+    ctx.fillStyle = rim;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, ch * 0.12, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = "#5d6166";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * TAU;
+      ctx.moveTo(c.x + Math.cos(a) * ch * 0.03, c.y + Math.sin(a) * ch * 0.03);
+      ctx.lineTo(c.x + Math.cos(a) * ch * 0.11, c.y + Math.sin(a) * ch * 0.11);
+    }
+    ctx.stroke();
+  }
+}
 
 function hexA(hex: string, alpha: number) {
   const n = parseInt(hex.slice(1), 16);

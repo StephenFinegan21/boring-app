@@ -16,6 +16,14 @@ export function GameStatLine({ statsKey }: { statsKey: GameStatsKey }) {
       ) : (
         <span>Not yet washed anything</span>
       );
+    case "carwash":
+      return stats.carwash.cars > 0 ? (
+        <span>
+          {plural(stats.carwash.cars, "car")} washed · {formatArea(stats.carwash.areaCleaned)} of paintwork
+        </span>
+      ) : (
+        <span>The car could do with a wash</span>
+      );
   }
 }
 

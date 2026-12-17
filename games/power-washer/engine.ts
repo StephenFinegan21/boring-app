@@ -3,13 +3,15 @@ import { CoverageSampler } from "@/lib/coverage";
 import { buzz } from "@/lib/haptics";
 import { drawStar, Particles } from "@/lib/particles";
 import { clamp, mulberry32, pick, randomSeed, range, type Rng } from "@/lib/random";
-import { addStat, PX_PER_METER } from "@/lib/stats";
+import { addStat, type GameStatsKey, PX_PER_METER } from "@/lib/stats";
 import { type CanvasSize, createLayer, type Layer, resizeLayer } from "@/lib/useCanvas";
 import type { Point } from "@/lib/usePointerStroke";
+import { CHALK_COLORS, paintChalk, paintLeaves, PAVEMENT_DEBRIS } from "./chalk";
+import { paintDroppings, paintWaterSpots, paintWindow, WET_RGB, WINDOW_GRIME, windowGeometry, windowGlass } from "./window";
 
-export type Surface = "brick" | "decking" | "paving" | "car";
+export type Surface = "brick" | "decking" | "paving" | "car" | "chalk" | "window";
 export type Nozzle = "small" | "medium" | "large";
-export type Tool = "water" | "soap";
+export type Tool = "water" | "soap" | "squeegee";
 
 export const NOZZLES: Nozzle[] = ["small", "medium", "large"];
 const NOZZLE_SCALE: Record<Nozzle, number> = { small: 0.6, medium: 1, large: 1.6 };
@@ -24,15 +26,22 @@ const HINT_AFTER = 2.5;
 const FADE_SECONDS = 0.8;
 const SPARKLE_SECONDS = 1.6;
 const TAU = Math.PI * 2;
+/** On squeegee surfaces, getting the dirt off is worth this much; drying the glass is the rest. */
+const DIRT_SHARE = 0.85;
+const WET_ALPHA = 0.1;
+const WET_OPACITY = 0.5;
+const BLADE_DEPTH = 10;
+const MAX_DRIPS = 60;
 
 type Options = {
   surfaces: Surface[];
-  statsKey: "washer" | "carwash";
+  statsKey: GameStatsKey;
   onProgress: (p: number) => void;
   onComplete: (surface: Surface) => void;
 };
 
 type Sparkle = { x: number; y: number; delay: number; size: number; rotation: number };
+type Drip = { x: number; y: number; speed: number; life: number; width: number };
 
 export class PowerWasherEngine {
   private size: CanvasSize = { width: 0, height: 0, dpr: 1 };
@@ -47,6 +56,8 @@ export class PowerWasherEngine {
   private particles = new Particles(700);
 
   private progress = 0;
+  /** Raw coverage before any washing, for surfaces where dirt only covers part of the screen. */
+  private baseline = 0;
   private dirty = false;
   private sampleTimer = 0;
   private fadeT = -1;
@@ -57,11 +68,21 @@ export class PowerWasherEngine {
   private residueCells: number[] = [];
   private stuckT = 0;
   private hintAlpha = 0;
+  /** Dirt progress before any squeegee scaling, so hints kick in at the same point on every surface. */
+  private nearlyClean = false;
 
   private foam: Layer | null = null;
   /** Where dirt can be, for surfaces that don't fill the screen. */
   private mask: Layer | null = null;
+  private maskPath: Path2D | null = null;
   private maskFill = 1;
+  /** Water left on the glass after rinsing; only the squeegee clears it. */
+  private wet: Layer | null = null;
+  private wetCells: number[] = [];
+  private drips: Drip[] = [];
+  /** Direction of travel; the blade sits across it. */
+  private bladeAngle = Math.PI / 2;
+  private bladeFrom: Point | null = null;
   private soapGrid = new Float32Array(0);
   private soapCols = 0;
   private soapRows = 0;
@@ -82,6 +103,14 @@ export class PowerWasherEngine {
 
   private get radius() {
     return clamp(Math.min(this.size.width, this.size.height) * 0.05, 20, 42) * NOZZLE_SCALE[this.nozzleSize];
+  }
+
+  private get bladeWidth() {
+    return this.radius * 2.6;
+  }
+
+  private get needsSqueegee() {
+    return this.surface === "window";
   }
 
   setNozzle(nozzle: Nozzle) {
@@ -108,21 +137,26 @@ export class PowerWasherEngine {
     this.stubborn = resizeLayer(this.stubborn, size);
     this.ingrained = resizeLayer(this.ingrained, size);
     this.foam = resizeLayer(this.foam, size);
+    if (this.wet) this.wet = resizeLayer(this.wet, size);
     this.clipToMask(this.grime.ctx);
     this.clipToMask(this.stubborn.ctx);
     this.clipToMask(this.ingrained.ctx);
+    if (this.wet) this.clipToMask(this.wet.ctx);
     this.resizeSoapGrid();
   }
 
   private paintMask() {
-    if (this.surface !== "car") {
+    const { width: w, height: h } = this.size;
+    this.maskPath =
+      this.surface === "car" ? carSilhouette(carGeometry(w, h)) : this.surface === "window" ? windowGlass(windowGeometry(w, h)) : null;
+    if (!this.maskPath) {
       this.mask = null;
       this.maskFill = 1;
       return;
     }
     this.mask = createLayer(this.size);
     this.mask.ctx.fillStyle = "#000";
-    this.mask.ctx.fill(carSilhouette(carGeometry(this.size.width, this.size.height)));
+    this.mask.ctx.fill(this.maskPath);
     this.maskFill = this.sampler.fill(this.mask.canvas);
   }
 
@@ -170,13 +204,18 @@ export class PowerWasherEngine {
     this.clipToMask(this.stubborn.ctx);
     this.clipToMask(this.ingrained.ctx);
     this.foam = createLayer(this.size);
+    this.wet = this.needsSqueegee ? createLayer(this.size) : null;
+    this.wetCells = [];
+    this.drips = [];
     this.soapGrid = new Float32Array(0);
     this.resizeSoapGrid();
+    this.baseline = Math.min(0.95, this.sampler.measure(this.dirtLayers(), CLEAN_ALPHA, this.mask?.canvas));
     this.progress = 0;
     this.dirtyCells = [];
     this.residueCells = [];
     this.stuckT = 0;
     this.hintAlpha = 0;
+    this.nearlyClean = false;
     this.fadeT = -1;
     this.sparkleT = -1;
     this.done = false;
@@ -187,6 +226,7 @@ export class PowerWasherEngine {
 
   start(p: Point) {
     this.nozzle = p;
+    this.bladeFrom = p;
     this.spraying = true;
     this.spray(p, 1);
   }
@@ -217,19 +257,22 @@ export class PowerWasherEngine {
   private spray(p: Point, strength: number) {
     if (!this.active) return;
     if (this.tool === "soap") this.spraySoap(p, strength);
+    else if (this.tool === "squeegee") this.squeegee(p);
     else this.sprayWater(p, strength);
   }
 
-  /** Visits soap cells under the nozzle, passing each cell's index and 0..1 falloff from the centre. */
-  private eachSoapCell(p: Point, r: number, fn: (i: number, falloff: number) => void) {
+  /** Visits soap cells under the nozzle, passing each cell's index, 0..1 falloff from the centre, and centre point. */
+  private eachSoapCell(p: Point, r: number, fn: (i: number, falloff: number, cx: number, cy: number) => void) {
     const x0 = Math.max(0, Math.floor((p.x - r) / SOAP_CELL));
     const x1 = Math.min(this.soapCols - 1, Math.floor((p.x + r) / SOAP_CELL));
     const y0 = Math.max(0, Math.floor((p.y - r) / SOAP_CELL));
     const y1 = Math.min(this.soapRows - 1, Math.floor((p.y + r) / SOAP_CELL));
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
-        const d = Math.hypot((x + 0.5) * SOAP_CELL - p.x, (y + 0.5) * SOAP_CELL - p.y);
-        if (d < r) fn(y * this.soapCols + x, 1 - d / r);
+        const cx = (x + 0.5) * SOAP_CELL;
+        const cy = (y + 0.5) * SOAP_CELL;
+        const d = Math.hypot(cx - p.x, cy - p.y);
+        if (d < r) fn(y * this.soapCols + x, 1 - d / r, cx, cy);
       }
     }
   }
@@ -269,7 +312,8 @@ export class PowerWasherEngine {
     });
     const s = cells ? soap / cells : 0;
     this.erase(this.grime.ctx, p, r, Math.min(1, 0.4 * strength * (1 + s)));
-    this.erase(this.stubborn.ctx, p, r * 0.9, Math.min(1, 0.075 * strength * (1 + 3 * s)));
+    const stubbornRate = this.surface === "chalk" ? 0.15 : 0.075;
+    this.erase(this.stubborn.ctx, p, r * 0.9, Math.min(1, stubbornRate * strength * (1 + 3 * s)));
     if (s > 0) {
       this.erase(this.ingrained.ctx, p, r * 0.9, Math.min(1, 0.9 * strength * Math.min(1, s * 4)));
       this.eachSoapCell(p, r, (i, f) => {
@@ -277,6 +321,7 @@ export class PowerWasherEngine {
       });
     }
     this.erase(this.foam.ctx, p, r, Math.min(1, 0.3 * strength));
+    if (this.wet) this.wetGlass(this.wet.ctx, p, r, strength);
     this.dirty = true;
     if (Math.random() < 0.25 * strength) {
       const a = Math.random() * TAU;
@@ -289,9 +334,133 @@ export class PowerWasherEngine {
         drag: 2,
         maxLife: range(Math.random, 0.3, 0.7),
         size: range(Math.random, 2, 4),
-        color: pick(Math.random, ["#4a4232", "#5c523d", "#39352a"]),
+        color: pick(Math.random, this.surface === "chalk" ? PAVEMENT_DEBRIS : ["#4a4232", "#5c523d", "#39352a"]),
         shape: "rect",
         spin: range(Math.random, -12, 12),
+      });
+    }
+  }
+
+  private wetGlass(ctx: CanvasRenderingContext2D, p: Point, r: number, strength: number) {
+    ctx.save();
+    if (this.maskPath) ctx.clip(this.maskPath);
+    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
+    g.addColorStop(0, `rgba(${WET_RGB},${Math.min(1, 0.35 * strength)})`);
+    g.addColorStop(0.7, `rgba(${WET_RGB},${Math.min(1, 0.2 * strength)})`);
+    g.addColorStop(1, `rgba(${WET_RGB},0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    for (let i = 0; i < 2; i++) {
+      if (Math.random() > 0.5 * strength) continue;
+      const a = Math.random() * TAU;
+      const d = Math.random() * r;
+      ctx.beginPath();
+      ctx.arc(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, range(Math.random, 1, 3.5), 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+    if (this.drips.length < MAX_DRIPS && Math.random() < 0.06 * strength) {
+      this.drips.push({
+        x: p.x + range(Math.random, -r, r) * 0.8,
+        y: p.y + r * 0.5,
+        speed: range(Math.random, 50, 120),
+        life: range(Math.random, 0.6, 1.6),
+        width: range(Math.random, 1.5, 3.5),
+      });
+    }
+  }
+
+  /** Water runs down the glass in streaks until it slows to a bead. */
+  private updateDrips(dt: number) {
+    if (!this.wet || !this.drips.length) return;
+    const ctx = this.wet.ctx;
+    ctx.save();
+    if (this.maskPath) ctx.clip(this.maskPath);
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "rgba(255,255,255,0.7)";
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    for (const d of this.drips) {
+      const y0 = d.y;
+      d.y += d.speed * dt;
+      d.speed *= 1 - dt * 0.8;
+      d.life -= dt;
+      ctx.lineWidth = d.width;
+      ctx.beginPath();
+      ctx.moveTo(d.x, y0);
+      ctx.lineTo(d.x, d.y);
+      ctx.stroke();
+      if (d.life <= 0) {
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.width * 1.2, 0, TAU);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+    this.drips = this.drips.filter((d) => d.life > 0);
+    this.dirty = true;
+  }
+
+  /** Pulls a rubber blade across the glass, wiping off water and suds, plus any dirt the soap has loosened. */
+  private squeegee(p: Point) {
+    if (!this.foam || !this.grime || !this.stubborn || !this.ingrained) return;
+    const from = this.bladeFrom ?? p;
+    const dx = p.x - from.x;
+    const dy = p.y - from.y;
+    const moved = Math.hypot(dx, dy);
+    if (moved > 0.5) {
+      const diff = ((((Math.atan2(dy, dx) - this.bladeAngle + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
+      this.bladeAngle += diff * Math.min(1, moved / 24);
+    }
+    this.bladeFrom = p;
+
+    const half = this.bladeWidth / 2;
+    const cos = Math.cos(this.bladeAngle);
+    const sin = Math.sin(this.bladeAngle);
+    let soap = 0;
+    let cells = 0;
+    this.eachSoapCell(p, half + SOAP_CELL, (i, _f, cx, cy) => {
+      const along = (cx - p.x) * cos + (cy - p.y) * sin;
+      const across = -(cx - p.x) * sin + (cy - p.y) * cos;
+      if (Math.abs(along) >= (BLADE_DEPTH + SOAP_CELL) / 2 || Math.abs(across) >= half) return;
+      soap += this.soapGrid[i];
+      cells++;
+      // Cells just ahead keep their soap so the next stamp can still lift the dirt under them.
+      if (along <= 0) this.soapGrid[i] = 0;
+    });
+    const lift = cells ? Math.min(1, (soap / cells) * 3) : 0;
+
+    const wipe = (ctx: CanvasRenderingContext2D, alpha: number) => {
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.translate(p.x, p.y);
+      ctx.rotate(this.bladeAngle);
+      ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+      ctx.fillRect(-BLADE_DEPTH / 2, -half, BLADE_DEPTH, half * 2);
+      ctx.restore();
+    };
+    if (this.wet) wipe(this.wet.ctx, 1);
+    wipe(this.foam.ctx, 1);
+    if (lift > 0) {
+      for (const layer of [this.grime, this.stubborn, this.ingrained]) wipe(layer.ctx, lift);
+    }
+    this.drips = this.drips.filter((d) => Math.hypot(d.x - p.x, d.y - p.y) > half);
+    this.dirty = true;
+
+    if (moved > 0.5 && Math.random() < 0.2) {
+      const end = Math.random() < 0.5 ? -1 : 1;
+      this.particles.add({
+        x: p.x - sin * half * end,
+        y: p.y + cos * half * end,
+        vx: cos * range(Math.random, 20, 80),
+        vy: sin * range(Math.random, 20, 80),
+        gravity: 500,
+        drag: 2,
+        maxLife: range(Math.random, 0.3, 0.6),
+        size: range(Math.random, 1.5, 3),
+        color: "rgba(215,235,255,0.85)",
       });
     }
   }
@@ -317,15 +486,22 @@ export class PowerWasherEngine {
     if (this.spraying && this.nozzle) {
       this.spray(this.nozzle, dt * 8);
       if (this.tool === "soap") this.spawnBubbles(this.nozzle, dt);
-      else this.spawnMist(this.nozzle, dt);
+      else if (this.tool === "water") this.spawnMist(this.nozzle, dt);
     }
+    if (this.active) this.updateDrips(dt);
 
     ctx.drawImage(this.clean.canvas, 0, 0, w, h);
     if (!this.done) {
-      ctx.globalAlpha = this.fadeT >= 0 ? Math.max(0, 1 - this.fadeT / FADE_SECONDS) : 1;
+      const fade = this.fadeT >= 0 ? Math.max(0, 1 - this.fadeT / FADE_SECONDS) : 1;
+      ctx.globalAlpha = fade;
       ctx.drawImage(this.grime.canvas, 0, 0, w, h);
       ctx.drawImage(this.ingrained.canvas, 0, 0, w, h);
       ctx.drawImage(this.stubborn.canvas, 0, 0, w, h);
+      if (this.wet) {
+        ctx.globalAlpha = fade * WET_OPACITY;
+        ctx.drawImage(this.wet.canvas, 0, 0, w, h);
+        ctx.globalAlpha = fade;
+      }
       ctx.drawImage(this.foam.canvas, 0, 0, w, h);
       ctx.globalAlpha = 1;
     }
@@ -344,7 +520,10 @@ export class PowerWasherEngine {
     this.particles.update(dt);
     this.particles.draw(ctx);
     this.drawSparkle(ctx, dt);
-    if (this.nozzle && this.active) this.drawLance(ctx);
+    if (this.nozzle && this.active) {
+      if (this.tool === "squeegee") this.drawSqueegee(ctx);
+      else this.drawLance(ctx);
+    }
 
     this.sampleTimer += dt;
     if (this.sampleTimer > 0.25 && this.dirty && this.active) {
@@ -358,7 +537,10 @@ export class PowerWasherEngine {
     this.moved = 0;
     const on = this.spraying && this.active;
     const fast = Math.min(this.speed / 1500, 1);
-    if (this.tool === "soap") {
+    if (this.tool === "squeegee") {
+      this.hiss.set({ gain: on ? fast * 0.05 : 0, frequency: 2600 + fast * 1800 });
+      this.rumble.set({ gain: 0 });
+    } else if (this.tool === "soap") {
       this.hiss.set({ gain: on ? 0.05 + fast * 0.03 : 0, frequency: 900 + fast * 600 });
       this.rumble.set({ gain: on ? 0.04 : 0 });
     } else {
@@ -372,22 +554,33 @@ export class PowerWasherEngine {
     this.residueCells = [];
     this.dirtyCells = [];
     this.sampler.measure([this.ingrained!.canvas], CLEAN_ALPHA, mask, this.residueCells);
-    const layers = [this.grime!.canvas, this.stubborn!.canvas, this.ingrained!.canvas];
-    let p = this.sampler.measure(layers, CLEAN_ALPHA, mask, this.dirtyCells);
+    const raw = this.sampler.measure(this.dirtLayers(), CLEAN_ALPHA, mask, this.dirtyCells);
+    let p = clamp((raw - this.baseline) / (1 - this.baseline), 0, 1);
     if (this.residueCells.length) p = Math.min(p, RESIDUE_PROGRESS_CAP);
     else if (this.dirtyCells.length) p = Math.min(p, 0.999);
+    this.nearlyClean = p >= HINT_FROM;
+    this.wetCells = [];
+    if (this.wet) {
+      const dry = this.sampler.measure([this.wet.canvas], WET_ALPHA, mask, this.wetCells);
+      p = this.dirtyCells.length ? p * DIRT_SHARE : DIRT_SHARE + (1 - DIRT_SHARE) * dry;
+      if (this.wetCells.length) p = Math.min(p, 0.999);
+    }
     if (p > this.progress) {
       this.addArea(p - this.progress);
       this.progress = p;
       this.cb.onProgress(p);
       this.stuckT = 0;
     }
-    if (!this.dirtyCells.length) this.finish();
+    if (!this.dirtyCells.length && !this.wetCells.length) this.finish();
+  }
+
+  private dirtLayers() {
+    return [this.grime!.canvas, this.stubborn!.canvas, this.ingrained!.canvas];
   }
 
   /** Once progress stalls near the end, gently pulse the spots that are still dirty. */
   private drawHints(ctx: CanvasRenderingContext2D, dt: number) {
-    const show = this.active && this.progress >= HINT_FROM && this.stuckT >= HINT_AFTER;
+    const show = this.active && this.nearlyClean && this.stuckT >= HINT_AFTER;
     this.hintAlpha = clamp(this.hintAlpha + (show ? dt : -dt * 3) / 0.6, 0, 1);
     if (this.hintAlpha <= 0) return;
     const { width: w, height: h } = this.size;
@@ -399,6 +592,7 @@ export class PowerWasherEngine {
     const groups = [
       { cells: this.dirtyCells.filter((i) => !residue.has(i)), color: "255,236,150" },
       { cells: this.residueCells, color: "143,208,255" },
+      { cells: this.dirtyCells.length ? [] : this.wetCells, color: "255,255,255" },
     ];
     for (const { cells, color } of groups) {
       if (!cells.length) continue;
@@ -417,7 +611,8 @@ export class PowerWasherEngine {
 
   private addArea(fraction: number) {
     const { width, height } = this.size;
-    addStat(this.cb.statsKey, "areaCleaned", (fraction * this.maskFill * width * height) / PX_PER_METER ** 2);
+    const covered = this.maskFill * (1 - this.baseline);
+    addStat(this.cb.statsKey, "areaCleaned", (fraction * covered * width * height) / PX_PER_METER ** 2);
   }
 
   private finish() {
@@ -427,6 +622,8 @@ export class PowerWasherEngine {
     this.fadeT = 0;
     this.spraying = false;
     if (this.cb.statsKey === "carwash") addStat("carwash", "cars", 1);
+    else if (this.cb.statsKey === "chalk") addStat("chalk", "pavements", 1);
+    else if (this.cb.statsKey === "windows") addStat("windows", "windows", 1);
     else addStat("washer", "surfaces", 1);
     chime();
     buzz([15, 60, 25]);
@@ -435,7 +632,7 @@ export class PowerWasherEngine {
   private startSparkle() {
     const { width: w, height: h } = this.size;
     this.sparkleT = 0;
-    const area = this.surface === "car" ? carGeometry(w, h) : { x: 0, y: 0, w, h };
+    const area = this.surface === "car" ? carGeometry(w, h) : this.surface === "window" ? windowGeometry(w, h) : { x: 0, y: 0, w, h };
     this.sparkles = Array.from({ length: Math.round(clamp((area.w * area.h) / 30000, 14, 40)) }, () => ({
       x: area.x + Math.random() * area.w,
       y: area.y + Math.random() * area.h * 0.8,
@@ -576,6 +773,45 @@ export class PowerWasherEngine {
     ctx.fill();
   }
 
+  /** Blade across the direction of travel, handle trailing behind it. */
+  private drawSqueegee(ctx: CanvasRenderingContext2D) {
+    const p = this.nozzle!;
+    const half = this.bladeWidth / 2;
+    const handle = clamp(half * 1.1, 34, 70);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(this.bladeAngle);
+
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.fillRect(-BLADE_DEPTH / 2 + 3, -half + 3, BLADE_DEPTH, half * 2);
+
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#e0a126";
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(-8, 0);
+    ctx.lineTo(-8 - handle, 0);
+    ctx.stroke();
+    ctx.strokeStyle = "#2b2b2b";
+    ctx.lineWidth = 11;
+    ctx.beginPath();
+    ctx.moveTo(-8 - handle * 0.55, 0);
+    ctx.lineTo(-8 - handle, 0);
+    ctx.stroke();
+
+    ctx.fillStyle = "#b9bec4";
+    ctx.beginPath();
+    ctx.roundRect(-BLADE_DEPTH / 2 - 7, -half, 9, half * 2, 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.45)";
+    ctx.fillRect(-BLADE_DEPTH / 2 - 6, -half + 2, 2, half * 2 - 4);
+    ctx.fillStyle = "#1e1e1e";
+    ctx.beginPath();
+    ctx.roundRect(-BLADE_DEPTH / 2 + 1, -half, BLADE_DEPTH - 2, half * 2, 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   private paintSurface(): Layer {
     const layer = createLayer(this.size);
     const rng = mulberry32(this.seed);
@@ -584,7 +820,10 @@ export class PowerWasherEngine {
     if (this.surface === "brick") paintBrick(ctx, w, h, rng);
     else if (this.surface === "decking") paintDecking(ctx, w, h, rng);
     else if (this.surface === "car") paintCar(ctx, w, h, rng);
+    else if (this.surface === "chalk") paintPaving(ctx, w, h, rng, CHALK_PAVING);
+    else if (this.surface === "window") paintWindow(ctx, w, h, rng, () => paintBrick(ctx, w, h, rng));
     else paintPaving(ctx, w, h, rng);
+    if (this.surface === "window") return layer;
     for (let i = 0; i < (w * h) / 50; i++) {
       ctx.fillStyle = rng() < 0.5 ? "rgba(0,0,0,0.07)" : "rgba(255,255,255,0.07)";
       ctx.fillRect(rng() * w, rng() * h, 1.5, 1.5);
@@ -597,10 +836,14 @@ export class PowerWasherEngine {
     const rng = mulberry32(this.seed + 7);
     const { ctx } = layer;
     const { width: w, height: h } = this.size;
+    if (this.surface === "chalk") {
+      paintChalk(ctx, w, h, rng);
+      return layer;
+    }
     const palette = GRIME[this.surface];
 
     ctx.fillStyle = palette[0];
-    ctx.globalAlpha = this.surface === "car" ? 0.78 : 0.9;
+    ctx.globalAlpha = this.surface === "window" ? 0.62 : this.surface === "car" ? 0.78 : 0.9;
     ctx.fillRect(0, 0, w, h);
     ctx.globalAlpha = 1;
 
@@ -616,7 +859,7 @@ export class PowerWasherEngine {
       ctx.fillRect(x - r, y - r, r * 2, r * 2);
     }
 
-    if (this.surface === "brick") {
+    if (this.surface === "brick" || this.surface === "window") {
       ctx.lineCap = "round";
       for (let i = 0; i < w / 70; i++) {
         const x = rng() * w;
@@ -639,12 +882,14 @@ export class PowerWasherEngine {
       ctx.fillStyle = rng() < 0.5 ? "rgba(0,0,0,0.12)" : "rgba(120,110,80,0.12)";
       ctx.fillRect(rng() * w, rng() * h, 2, 2);
     }
+    if (this.surface === "window") paintWaterSpots(ctx, w, h, rng);
     return layer;
   }
 
   /** A darker ghost of the stains, left behind when they're rinsed without soap. */
   private paintIngrained(stains: Layer): Layer {
     const layer = createLayer(this.size);
+    if (this.surface === "chalk") return layer;
     const { ctx } = layer;
     const { width: w, height: h } = this.size;
     ctx.globalAlpha = 0.6;
@@ -660,6 +905,14 @@ export class PowerWasherEngine {
   private paintStains(): Layer {
     const layer = createLayer(this.size);
     const rng = mulberry32(this.seed + 13);
+    if (this.surface === "chalk") {
+      paintLeaves(layer.ctx, this.size.width, this.size.height, rng);
+      return layer;
+    }
+    if (this.surface === "window") {
+      paintDroppings(layer.ctx, this.size.width, this.size.height, rng);
+      return layer;
+    }
     const { ctx } = layer;
     const { width: w, height: h } = this.size;
     const car = this.surface === "car" ? carGeometry(w, h) : null;
@@ -692,6 +945,8 @@ const GRIME: Record<Surface, string[]> = {
   decking: ["#4d5038", "#5c5a44", "#40432f", "#555038"],
   paving: ["#3f4433", "#4e5340", "#575343", "#363b2c"],
   car: ["#6b5d48", "#7a6a52", "#5c5040", "#857560"],
+  chalk: CHALK_COLORS,
+  window: WINDOW_GRIME,
 };
 
 const STAIN_COLORS: Partial<Record<Surface, string[]>> = {
@@ -931,14 +1186,22 @@ function paintDecking(ctx: CanvasRenderingContext2D, w: number, h: number, rng: 
   }
 }
 
-function paintPaving(ctx: CanvasRenderingContext2D, w: number, h: number, rng: Rng) {
+const PAVING = [
+  ["#b9b4ab", "#aca69c", "#c4bfb6", "#a39d93"],
+  ["#c7b9a1", "#bcae95", "#d1c4ac", "#b2a38a"],
+  ["#9fa3a6", "#959a9e", "#aaaeb1", "#8c9195"],
+];
+
+/** Darker slabs so pale chalk reads clearly. */
+const CHALK_PAVING = [
+  ["#6f7275", "#676a6d", "#77797c", "#606366"],
+  ["#7a746b", "#726c63", "#827c73", "#6a645c"],
+];
+
+function paintPaving(ctx: CanvasRenderingContext2D, w: number, h: number, rng: Rng, palettes = PAVING) {
   const s = clamp(Math.min(w, h) / 5, 90, 160);
   const gap = 6;
-  const palette = pick(rng, [
-    ["#b9b4ab", "#aca69c", "#c4bfb6", "#a39d93"],
-    ["#c7b9a1", "#bcae95", "#d1c4ac", "#b2a38a"],
-    ["#9fa3a6", "#959a9e", "#aaaeb1", "#8c9195"],
-  ]);
+  const palette = pick(rng, palettes);
   ctx.fillStyle = "#4e4a44";
   ctx.fillRect(0, 0, w, h);
   for (let row = 0, y = 0; y < h; row++, y += s) {

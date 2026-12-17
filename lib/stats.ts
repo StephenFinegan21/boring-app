@@ -5,10 +5,12 @@ import { useSyncExternalStore } from "react";
 export type Stats = {
   washer: { areaCleaned: number; surfaces: number };
   carwash: { areaCleaned: number; cars: number };
+  chalk: { areaCleaned: number; pavements: number };
+  windows: { areaCleaned: number; windows: number };
   totalSeconds: number;
 };
 
-export type GameStatsKey = "washer" | "carwash";
+export type GameStatsKey = "washer" | "carwash" | "chalk" | "windows";
 
 const KEY = "boring.stats.v1";
 const FLUSH_MS = 2000;
@@ -19,6 +21,8 @@ export const PX_PER_METER = 220;
 const empty = (): Stats => ({
   washer: { areaCleaned: 0, surfaces: 0 },
   carwash: { areaCleaned: 0, cars: 0 },
+  chalk: { areaCleaned: 0, pavements: 0 },
+  windows: { areaCleaned: 0, windows: 0 },
   totalSeconds: 0,
 });
 
@@ -36,6 +40,8 @@ function read(): Stats {
       cache = {
         washer: { ...base.washer, ...parsed.washer },
         carwash: { ...base.carwash, ...parsed.carwash },
+        chalk: { ...base.chalk, ...parsed.chalk },
+        windows: { ...base.windows, ...parsed.windows },
         totalSeconds: parsed.totalSeconds ?? 0,
       };
       return cache;

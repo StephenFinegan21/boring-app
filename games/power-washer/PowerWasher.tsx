@@ -1,17 +1,25 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GameShell, ShellButton } from "@/components/GameShell";
+import type { GameStatsKey } from "@/lib/stats";
 import { useCanvas } from "@/lib/useCanvas";
 import { usePointerStroke } from "@/lib/usePointerStroke";
 import { GROUND_SURFACES, type Nozzle, NOZZLES, PowerWasherEngine, type Surface, type Tool } from "./engine";
 
-const DONE_TITLES: Record<Surface, string> = {
-  brick: "Bricks: spotless.",
-  decking: "Decking: like new.",
-  paving: "Paving: pristine.",
-  car: "Car: showroom shine.",
+const DONE: Record<Surface, { title: string; subtitle: string }> = {
+  brick: { title: "Bricks: spotless.", subtitle: "Not a speck left." },
+  decking: { title: "Decking: like new.", subtitle: "Not a speck left." },
+  paving: { title: "Paving: pristine.", subtitle: "Not a speck left." },
+  car: { title: "Car: showroom shine.", subtitle: "Not a speck left." },
+  chalk: { title: "Pavement: blank slate.", subtitle: "Ready for tomorrow's masterpieces." },
+  window: { title: "Window: crystal clear.", subtitle: "Not a streak in sight." },
 };
+
+const TOOL_LABELS: Record<Tool, string> = { water: "Water", soap: "Soap", squeegee: "Squeegee" };
+
+const DEFAULT_HINT =
+  "Drag to spray (or tap Space). [ ] change nozzle, Q swaps water and soap. Heavy stains need soap to fully lift.";
 
 const NOZZLE_LABELS: Record<Nozzle, string> = { small: "S", medium: "M", large: "L" };
 
@@ -32,12 +40,17 @@ export default function PowerWasher() {
 type WasherGameProps = {
   title: string;
   surfaces: Surface[];
-  statsKey: "washer" | "carwash";
+  statsKey: GameStatsKey;
   /** Used in "New surface" / "Next surface". */
   noun: string;
+  /** Offer the soap tool. */
+  soap?: boolean;
+  /** Offer the squeegee, for surfaces that must be wiped dry to finish. */
+  squeegee?: boolean;
+  hint?: string;
 };
 
-export function WasherGame({ title, surfaces, statsKey, noun }: WasherGameProps) {
+export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squeegee = false, hint = DEFAULT_HINT }: WasherGameProps) {
   const [progress, setProgress] = useState(0);
   const [doneSurface, setDoneSurface] = useState<Surface | null>(null);
   const [nozzle, setNozzle] = useState<Nozzle>("medium");
@@ -76,18 +89,24 @@ export function WasherGame({ title, surfaces, statsKey, noun }: WasherGameProps)
   const nozzleIndex = NOZZLES.indexOf(nozzle);
   const stepNozzle = (delta: number) =>
     setNozzle((n) => NOZZLES[Math.min(NOZZLES.length - 1, Math.max(0, NOZZLES.indexOf(n) + delta))]);
-  const toggleTool = () => setTool((t) => (t === "water" ? "soap" : "water"));
+  const tools = useMemo<Tool[]>(
+    () => ["water", ...(soap ? (["soap"] as const) : []), ...(squeegee ? (["squeegee"] as const) : [])],
+    [soap, squeegee],
+  );
+  const cycleTool = useCallback(() => setTool((t) => tools[(tools.indexOf(t) + 1) % tools.length]), [tools]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const picked = tools[Number(e.key) - 1];
       if (e.key === "[") stepNozzle(-1);
       else if (e.key === "]") stepNozzle(1);
-      else if (e.key === "q" || e.key === "Q") toggleTool();
+      else if (tools.length > 1 && (e.key === "q" || e.key === "Q")) cycleTool();
+      else if (tools.length > 1 && picked) setTool(picked);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [tools, cycleTool]);
 
   const next = () => {
     release();
@@ -99,25 +118,32 @@ export function WasherGame({ title, surfaces, statsKey, noun }: WasherGameProps)
     <GameShell
       title={title}
       progress={progress}
-      hint="Drag to spray (or tap Space). [ ] change nozzle, Q swaps water and soap. Heavy stains need soap to fully lift."
+      hint={hint}
       onNew={next}
       newLabel={`New ${noun}`}
-      completion={doneSurface ? { title: DONE_TITLES[doneSurface], subtitle: "Not a speck left.", action: `Next ${noun}` } : null}
+      completion={doneSurface ? { ...DONE[doneSurface], action: `Next ${noun}` } : null}
       actions={
         <>
-          <ShellButton onClick={toggleTool} label={tool === "water" ? "Water" : "Soap"}>
-            {tool === "water" ? (
-              <svg {...iconProps}>
-                <path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z" />
-              </svg>
-            ) : (
-              <svg {...iconProps}>
-                <circle cx="9" cy="14" r="5" />
-                <circle cx="17" cy="8" r="3" />
-                <circle cx="18" cy="17" r="2" />
-              </svg>
-            )}
-          </ShellButton>
+          {tools.length > 1 && (
+            <ShellButton onClick={cycleTool} label={TOOL_LABELS[tool]}>
+              {tool === "water" ? (
+                <svg {...iconProps}>
+                  <path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z" />
+                </svg>
+              ) : tool === "soap" ? (
+                <svg {...iconProps}>
+                  <circle cx="9" cy="14" r="5" />
+                  <circle cx="17" cy="8" r="3" />
+                  <circle cx="18" cy="17" r="2" />
+                </svg>
+              ) : (
+                <svg {...iconProps}>
+                  <rect x="3" y="4" width="18" height="5" rx="1.5" />
+                  <path d="M12 9v11" />
+                </svg>
+              )}
+            </ShellButton>
+          )}
           <div className="flex items-center gap-1">
             <ShellButton onClick={() => stepNozzle(-1)} label="Smaller nozzle" iconOnly disabled={nozzleIndex === 0}>
               <svg {...iconProps}>

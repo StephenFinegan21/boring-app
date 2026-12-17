@@ -34,6 +34,15 @@ export function GameShell({ title, children, progress, hint, completion, onNew, 
   }, []);
 
   useEffect(() => {
+    const onKey = () => {
+      unlockAudio();
+      setHintVisible(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
     if (!hintVisible) return;
     const id = setTimeout(() => setHintVisible(false), 6000);
     return () => clearTimeout(id);
@@ -123,19 +132,22 @@ export function ShellButton({
   label,
   children,
   iconOnly = false,
+  disabled = false,
 }: {
   onClick: () => void;
   label: string;
   children: ReactNode;
   iconOnly?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-label={label}
       title={label}
-      className="flex h-10 items-center gap-2 rounded-full bg-white/85 px-2.5 text-sm font-medium text-neutral-800 shadow-sm backdrop-blur transition hover:bg-white active:scale-95"
+      className="flex h-10 items-center gap-2 rounded-full bg-white/85 px-2.5 text-sm font-medium text-neutral-800 shadow-sm backdrop-blur transition hover:bg-white active:scale-95 disabled:pointer-events-none disabled:opacity-40"
     >
       {children}
       {!iconOnly && <span className="hidden pr-1 sm:inline">{label}</span>}

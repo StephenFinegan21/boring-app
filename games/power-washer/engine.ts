@@ -8,6 +8,12 @@ import { type CanvasSize, createLayer, type Layer, resizeLayer } from "@/lib/use
 import type { Point } from "@/lib/usePointerStroke";
 
 export type Surface = "brick" | "decking" | "paving";
+export type Nozzle = "small" | "medium" | "large";
+export type Tool = "water" | "soap";
+
+export const NOZZLES: Nozzle[] = ["small", "medium", "large"];
+const NOZZLE_SCALE: Record<Nozzle, number> = { small: 0.6, medium: 1, large: 1.6 };
+const SOAP_CELL = 16;
 
 const SURFACES: Surface[] = ["brick", "decking", "paving"];
 const COMPLETE_AT = 0.97;
@@ -40,6 +46,13 @@ export class PowerWasherEngine {
   private sparkles: Sparkle[] = [];
   private done = false;
 
+  private foam: Layer | null = null;
+  private soapGrid = new Float32Array(0);
+  private soapCols = 0;
+  private soapRows = 0;
+
+  private nozzleSize: Nozzle = "medium";
+  private tool: Tool = "water";
   private nozzle: Point | null = null;
   private spraying = false;
   private moved = 0;
@@ -51,7 +64,15 @@ export class PowerWasherEngine {
   constructor(private cb: Callbacks) {}
 
   private get radius() {
-    return clamp(Math.min(this.size.width, this.size.height) * 0.05, 20, 42);
+    return clamp(Math.min(this.size.width, this.size.height) * 0.05, 20, 42) * NOZZLE_SCALE[this.nozzleSize];
+  }
+
+  setNozzle(nozzle: Nozzle) {
+    this.nozzleSize = nozzle;
+  }
+
+  setTool(tool: Tool) {
+    this.tool = tool;
   }
 
   private get active() {
@@ -60,13 +81,33 @@ export class PowerWasherEngine {
 
   resize(size: CanvasSize) {
     this.size = size;
-    if (!this.clean || !this.grime || !this.stubborn) {
+    if (!this.clean || !this.grime || !this.stubborn || !this.foam) {
       this.build();
       return;
     }
     this.clean = this.paintSurface();
     this.grime = resizeLayer(this.grime, size);
     this.stubborn = resizeLayer(this.stubborn, size);
+    this.foam = resizeLayer(this.foam, size);
+    this.resizeSoapGrid();
+  }
+
+  private resizeSoapGrid() {
+    const cols = Math.max(1, Math.ceil(this.size.width / SOAP_CELL));
+    const rows = Math.max(1, Math.ceil(this.size.height / SOAP_CELL));
+    const next = new Float32Array(cols * rows);
+    if (this.soapGrid.length) {
+      for (let y = 0; y < rows; y++) {
+        const oy = Math.min(this.soapRows - 1, Math.floor((y / rows) * this.soapRows));
+        for (let x = 0; x < cols; x++) {
+          const ox = Math.min(this.soapCols - 1, Math.floor((x / cols) * this.soapCols));
+          next[y * cols + x] = this.soapGrid[oy * this.soapCols + ox];
+        }
+      }
+    }
+    this.soapGrid = next;
+    this.soapCols = cols;
+    this.soapRows = rows;
   }
 
   newLevel() {
@@ -80,6 +121,9 @@ export class PowerWasherEngine {
     this.clean = this.paintSurface();
     this.grime = this.paintGrime();
     this.stubborn = this.paintStains();
+    this.foam = createLayer(this.size);
+    this.soapGrid = new Float32Array(0);
+    this.resizeSoapGrid();
     this.progress = 0;
     this.fadeT = -1;
     this.sparkleT = -1;
@@ -119,10 +163,67 @@ export class PowerWasherEngine {
   }
 
   private spray(p: Point, strength: number) {
-    if (!this.active || !this.grime || !this.stubborn) return;
+    if (!this.active) return;
+    if (this.tool === "soap") this.spraySoap(p, strength);
+    else this.sprayWater(p, strength);
+  }
+
+  /** Visits soap cells under the nozzle, passing each cell's index and 0..1 falloff from the centre. */
+  private eachSoapCell(p: Point, r: number, fn: (i: number, falloff: number) => void) {
+    const x0 = Math.max(0, Math.floor((p.x - r) / SOAP_CELL));
+    const x1 = Math.min(this.soapCols - 1, Math.floor((p.x + r) / SOAP_CELL));
+    const y0 = Math.max(0, Math.floor((p.y - r) / SOAP_CELL));
+    const y1 = Math.min(this.soapRows - 1, Math.floor((p.y + r) / SOAP_CELL));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const d = Math.hypot((x + 0.5) * SOAP_CELL - p.x, (y + 0.5) * SOAP_CELL - p.y);
+        if (d < r) fn(y * this.soapCols + x, 1 - d / r);
+      }
+    }
+  }
+
+  private spraySoap(p: Point, strength: number) {
+    if (!this.foam) return;
     const r = this.radius;
-    this.erase(this.grime.ctx, p, r, 0.4 * strength);
-    this.erase(this.stubborn.ctx, p, r * 0.9, 0.075 * strength);
+    this.eachSoapCell(p, r, (i, f) => {
+      this.soapGrid[i] = Math.min(1, this.soapGrid[i] + 0.12 * strength * (0.4 + f));
+    });
+    const ctx = this.foam.ctx;
+    for (let i = 0; i < 2; i++) {
+      const a = Math.random() * TAU;
+      const d = Math.random() * r * 0.6;
+      const x = p.x + Math.cos(a) * d;
+      const y = p.y + Math.sin(a) * d;
+      const br = r * range(Math.random, 0.35, 0.7);
+      const g = ctx.createRadialGradient(x, y, 0, x, y, br);
+      g.addColorStop(0, `rgba(255,255,255,${0.14 * strength})`);
+      g.addColorStop(0.6, `rgba(240,248,255,${0.08 * strength})`);
+      g.addColorStop(1, "rgba(240,248,255,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, br, 0, TAU);
+      ctx.fill();
+    }
+  }
+
+  private sprayWater(p: Point, strength: number) {
+    if (!this.grime || !this.stubborn || !this.foam) return;
+    const r = this.radius;
+    let soap = 0;
+    let cells = 0;
+    this.eachSoapCell(p, r, (i) => {
+      soap += this.soapGrid[i];
+      cells++;
+    });
+    const s = cells ? soap / cells : 0;
+    this.erase(this.grime.ctx, p, r, Math.min(1, 0.4 * strength * (1 + s)));
+    this.erase(this.stubborn.ctx, p, r * 0.9, Math.min(1, 0.075 * strength * (1 + 3 * s)));
+    if (s > 0) {
+      this.eachSoapCell(p, r, (i, f) => {
+        this.soapGrid[i] = Math.max(0, this.soapGrid[i] - 0.15 * strength * (0.4 + f));
+      });
+    }
+    this.erase(this.foam.ctx, p, r, Math.min(1, 0.3 * strength));
     this.dirty = true;
     if (Math.random() < 0.25 * strength) {
       const a = Math.random() * TAU;
@@ -158,11 +259,12 @@ export class PowerWasherEngine {
 
   frame(ctx: CanvasRenderingContext2D, dt: number) {
     const { width: w, height: h } = this.size;
-    if (!this.clean || !this.grime || !this.stubborn) return;
+    if (!this.clean || !this.grime || !this.stubborn || !this.foam) return;
 
     if (this.spraying && this.nozzle) {
       this.spray(this.nozzle, dt * 8);
-      this.spawnMist(this.nozzle, dt);
+      if (this.tool === "soap") this.spawnBubbles(this.nozzle, dt);
+      else this.spawnMist(this.nozzle, dt);
     }
 
     ctx.drawImage(this.clean.canvas, 0, 0, w, h);
@@ -170,6 +272,7 @@ export class PowerWasherEngine {
       ctx.globalAlpha = this.fadeT >= 0 ? Math.max(0, 1 - this.fadeT / FADE_SECONDS) : 1;
       ctx.drawImage(this.grime.canvas, 0, 0, w, h);
       ctx.drawImage(this.stubborn.canvas, 0, 0, w, h);
+      ctx.drawImage(this.foam.canvas, 0, 0, w, h);
       ctx.globalAlpha = 1;
     }
 
@@ -199,8 +302,13 @@ export class PowerWasherEngine {
     this.moved = 0;
     const on = this.spraying && this.active;
     const fast = Math.min(this.speed / 1500, 1);
-    this.hiss.set({ gain: on ? 0.09 + fast * 0.07 : 0, frequency: 1700 + fast * 1600 });
-    this.rumble.set({ gain: on ? 0.14 : 0 });
+    if (this.tool === "soap") {
+      this.hiss.set({ gain: on ? 0.05 + fast * 0.03 : 0, frequency: 900 + fast * 600 });
+      this.rumble.set({ gain: on ? 0.04 : 0 });
+    } else {
+      this.hiss.set({ gain: on ? 0.09 + fast * 0.07 : 0, frequency: 1700 + fast * 1600 });
+      this.rumble.set({ gain: on ? 0.14 : 0 });
+    }
   }
 
   private measure() {
@@ -295,6 +403,27 @@ export class PowerWasherEngine {
     }
   }
 
+  private spawnBubbles(p: Point, dt: number) {
+    const r = this.radius;
+    const n = Math.ceil(dt * 40);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * TAU;
+      const d = Math.random() * r * 0.8;
+      const speed = range(Math.random, 10, 60);
+      this.particles.add({
+        x: p.x + Math.cos(a) * d,
+        y: p.y + Math.sin(a) * d,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed - 20,
+        gravity: 30,
+        drag: 2,
+        maxLife: range(Math.random, 0.5, 1.1),
+        size: range(Math.random, 2, 5),
+        color: Math.random() < 0.6 ? "rgba(255,255,255,0.75)" : "rgba(215,235,255,0.7)",
+      });
+    }
+  }
+
   private drawLance(ctx: CanvasRenderingContext2D) {
     const { width: w, height: h } = this.size;
     const p = this.nozzle!;
@@ -345,7 +474,7 @@ export class PowerWasherEngine {
     ctx.moveTo(base.x - uy * 2, base.y + ux * 2);
     ctx.lineTo(tip.x - uy * 2, tip.y + ux * 2);
     ctx.stroke();
-    ctx.fillStyle = "#f0b929";
+    ctx.fillStyle = this.tool === "soap" ? "#8fd0ff" : "#f0b929";
     ctx.beginPath();
     ctx.arc(tip.x, tip.y, 5.5, 0, TAU);
     ctx.fill();

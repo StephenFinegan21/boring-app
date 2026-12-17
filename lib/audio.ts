@@ -75,18 +75,17 @@ export function useMuted() {
 
 type VoiceParams = { gain: number; frequency?: number };
 
-abstract class Voice {
-  protected gainNode: GainNode | null = null;
-  protected filter: BiquadFilterNode | null = null;
-  private source: AudioScheduledSourceNode | null = null;
+/** Looping filtered noise: spray hiss, rumble, whooshes. */
+export class NoiseVoice {
+  private gainNode: GainNode | null = null;
+  private filter: BiquadFilterNode | null = null;
+  private source: AudioBufferSourceNode | null = null;
 
   constructor(
-    protected filterType: BiquadFilterType,
-    protected baseFrequency: number,
-    protected q = 1,
+    private filterType: BiquadFilterType,
+    private baseFrequency: number,
+    private q = 1,
   ) {}
-
-  protected abstract createSource(ac: AudioContext): AudioScheduledSourceNode;
 
   /** Smoothly moves the voice towards the given level (0 = silent). */
   set({ gain, frequency }: VoiceParams, smoothing = 0.06) {
@@ -99,17 +98,15 @@ abstract class Voice {
       this.filter.Q.value = this.q;
       this.gainNode = ctx.createGain();
       this.gainNode.gain.value = 0;
-      this.source = this.createSource(ctx);
+      this.source = ctx.createBufferSource();
+      this.source.buffer = getNoiseBuffer(ctx);
+      this.source.loop = true;
       this.source.connect(this.filter).connect(this.gainNode).connect(master);
       this.source.start();
     }
     const t = ctx.currentTime;
     this.gainNode!.gain.setTargetAtTime(gain, t, smoothing);
-    if (frequency !== undefined) this.applyFrequency(frequency, t, smoothing);
-  }
-
-  protected applyFrequency(frequency: number, t: number, smoothing: number) {
-    this.filter!.frequency.setTargetAtTime(frequency, t, smoothing);
+    if (frequency !== undefined) this.filter!.frequency.setTargetAtTime(frequency, t, smoothing);
   }
 
   dispose() {
@@ -119,40 +116,6 @@ abstract class Voice {
     this.source?.disconnect();
     this.gainNode?.disconnect();
     this.source = null;
-  }
-}
-
-/** Looping filtered noise: spray hiss, sand scrape, whooshes. */
-export class NoiseVoice extends Voice {
-  protected createSource(ac: AudioContext) {
-    const src = ac.createBufferSource();
-    src.buffer = getNoiseBuffer(ac);
-    src.loop = true;
-    return src;
-  }
-}
-
-/** Oscillator through a lowpass filter; `frequency` sets pitch. */
-export class ToneVoice extends Voice {
-  private osc: OscillatorNode | null = null;
-
-  constructor(
-    private type: OscillatorType,
-    private pitch: number,
-    cutoff = 500,
-  ) {
-    super("lowpass", cutoff, 0.8);
-  }
-
-  protected createSource(ac: AudioContext) {
-    this.osc = ac.createOscillator();
-    this.osc.type = this.type;
-    this.osc.frequency.value = this.pitch;
-    return this.osc;
-  }
-
-  protected applyFrequency(frequency: number, t: number, smoothing: number) {
-    this.osc?.frequency.setTargetAtTime(frequency, t, smoothing);
   }
 }
 
@@ -173,20 +136,4 @@ export function chime(notes = [523.25, 659.25, 783.99, 1046.5], spacing = 0.09) 
     osc.start(t);
     osc.stop(t + 1.5);
   });
-}
-
-/** Short soft click/tap. */
-export function tick(frequency = 220, duration = 0.08, volume = 0.15) {
-  if (!ctx || !master) return;
-  const t = ctx.currentTime;
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = "triangle";
-  osc.frequency.setValueAtTime(frequency, t);
-  osc.frequency.exponentialRampToValueAtTime(frequency * 0.5, t + duration);
-  gain.gain.setValueAtTime(volume, t);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t + duration);
-  osc.connect(gain).connect(master);
-  osc.start(t);
-  osc.stop(t + duration + 0.02);
 }

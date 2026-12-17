@@ -4,12 +4,10 @@ import { useSyncExternalStore } from "react";
 
 export type Stats = {
   washer: { areaCleaned: number; surfaces: number };
-  mower: { areaMowed: number; lawns: number };
-  sand: { distanceRaked: number; smooths: number };
   totalSeconds: number;
 };
 
-export type GameStatsKey = "washer" | "mower" | "sand";
+export type GameStatsKey = "washer";
 
 const KEY = "boring.stats.v1";
 const FLUSH_MS = 2000;
@@ -19,8 +17,6 @@ export const PX_PER_METER = 220;
 
 const empty = (): Stats => ({
   washer: { areaCleaned: 0, surfaces: 0 },
-  mower: { areaMowed: 0, lawns: 0 },
-  sand: { distanceRaked: 0, smooths: 0 },
   totalSeconds: 0,
 });
 
@@ -37,8 +33,6 @@ function read(): Stats {
       const parsed = JSON.parse(raw) as Partial<Stats>;
       cache = {
         washer: { ...base.washer, ...parsed.washer },
-        mower: { ...base.mower, ...parsed.mower },
-        sand: { ...base.sand, ...parsed.sand },
         totalSeconds: parsed.totalSeconds ?? 0,
       };
       return cache;
@@ -100,12 +94,6 @@ export function formatArea(m2: number) {
   if (m2 >= 10000) return `${(m2 / 10000).toFixed(2)} ha`;
   if (m2 >= 100) return `${Math.round(m2).toLocaleString()} m²`;
   return `${m2.toFixed(1)} m²`;
-}
-
-export function formatDistance(m: number) {
-  if (m >= 1000) return `${(m / 1000).toFixed(2)} km`;
-  if (m >= 100) return `${Math.round(m)} m`;
-  return `${m.toFixed(1)} m`;
 }
 
 export function formatDuration(seconds: number) {

@@ -7,6 +7,8 @@ export type Point = { x: number; y: number };
 type Handlers = {
   /** Distance in CSS px between interpolated points. */
   spacing?: number;
+  /** `KeyboardEvent.code` that toggles a hands-free stroke steered by the hovering mouse, e.g. "Space". */
+  toggleKey?: string;
   onStart?: (p: Point) => void;
   /** `points` are evenly spaced along the drag; `current` is the raw pointer position. */
   onMove?: (points: Point[], current: Point) => void;
@@ -15,9 +17,13 @@ type Handlers = {
   onLeave?: () => void;
 };
 
-/** Single-pointer drag tracking (mouse, pen, touch) with gap-free interpolation. */
+/**
+ * Single-pointer drag tracking (mouse, pen, touch) with gap-free interpolation.
+ * Returns `release`, which ends a key-toggled stroke if one is running.
+ */
 export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>, handlers: Handlers) {
   const ref = useRef<Handlers>({});
+  const releaseRef = useRef(() => {});
 
   useEffect(() => {
     ref.current = handlers;
@@ -28,31 +34,17 @@ export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>,
     if (!el) return;
 
     let activeId: number | null = null;
+    let toggled = false;
     let last: Point | null = null;
+    let hover: Point | null = null;
 
     const toPoint = (e: PointerEvent): Point => {
       const rect = el.getBoundingClientRect();
       return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     };
 
-    const onDown = (e: PointerEvent) => {
-      if (activeId !== null) return;
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-      e.preventDefault();
-      activeId = e.pointerId;
-      try {
-        el.setPointerCapture(e.pointerId);
-      } catch {}
-      last = toPoint(e);
-      ref.current.onStart?.(last);
-    };
-
-    const onMove = (e: PointerEvent) => {
-      if (activeId === null) {
-        if (e.pointerType === "mouse") ref.current.onHover?.(toPoint(e));
-        return;
-      }
-      if (e.pointerId !== activeId || !last) return;
+    const stroke = (e: PointerEvent) => {
+      if (!last) return;
       const spacing = ref.current.spacing ?? 4;
       const coalesced = e.getCoalescedEvents?.() ?? [];
       const events = coalesced.length ? coalesced : [e];
@@ -73,6 +65,37 @@ export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>,
       ref.current.onMove?.(points, current);
     };
 
+    const endToggle = () => {
+      if (!toggled) return;
+      toggled = false;
+      last = null;
+      ref.current.onEnd?.();
+    };
+    releaseRef.current = endToggle;
+
+    const onDown = (e: PointerEvent) => {
+      if (activeId !== null || toggled) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      activeId = e.pointerId;
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {}
+      last = toPoint(e);
+      ref.current.onStart?.(last);
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (activeId === null) {
+        if (e.pointerType !== "mouse") return;
+        hover = toPoint(e);
+        if (toggled) stroke(e);
+        else ref.current.onHover?.(hover);
+        return;
+      }
+      if (e.pointerId === activeId) stroke(e);
+    };
+
     const onUp = (e: PointerEvent) => {
       if (e.pointerId !== activeId) return;
       activeId = null;
@@ -82,7 +105,22 @@ export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>,
     };
 
     const onLeave = (e: PointerEvent) => {
-      if (activeId === null && e.pointerType === "mouse") ref.current.onLeave?.();
+      if (activeId === null && !toggled && e.pointerType === "mouse") ref.current.onLeave?.();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!ref.current.toggleKey || e.code !== ref.current.toggleKey) return;
+      e.preventDefault();
+      if (e.repeat || activeId !== null) return;
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      if (toggled) return endToggle();
+      toggled = true;
+      last = hover ?? { x: el.clientWidth / 2, y: el.clientHeight / 2 };
+      ref.current.onStart?.(last);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (ref.current.toggleKey && e.code === ref.current.toggleKey) e.preventDefault();
     };
 
     el.addEventListener("pointerdown", onDown);
@@ -90,12 +128,20 @@ export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>,
     el.addEventListener("pointerup", onUp);
     el.addEventListener("pointercancel", onUp);
     el.addEventListener("pointerleave", onLeave);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", endToggle);
     return () => {
       el.removeEventListener("pointerdown", onDown);
       el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerup", onUp);
       el.removeEventListener("pointercancel", onUp);
       el.removeEventListener("pointerleave", onLeave);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", endToggle);
     };
   }, [canvasRef]);
+
+  return { release: () => releaseRef.current() };
 }

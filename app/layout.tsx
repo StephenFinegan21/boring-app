@@ -13,13 +13,18 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const siteUrl = "https://boring-app-omega.vercel.app";
+const description =
+  "Nothing to win. Nothing to lose. Quietly satisfying cleaning games in the browser — no scores, no timers.";
+
 export const metadata: Metadata = {
+  metadataBase: new URL(siteUrl),
   applicationName: "The Boring App",
   title: {
     default: "The Boring App",
     template: "%s · The Boring App",
   },
-  description: "Nothing to win. Nothing to lose. Just quietly satisfying little things to do.",
+  description,
   appleWebApp: {
     capable: true,
     title: "The Boring App",
@@ -34,6 +39,19 @@ export const metadata: Metadata = {
       { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
     ],
     apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
+  openGraph: {
+    type: "website",
+    locale: "en_US",
+    url: siteUrl,
+    siteName: "The Boring App",
+    title: "The Boring App",
+    description,
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "The Boring App",
+    description,
   },
 };
 

@@ -11,6 +11,7 @@ export default function WindowWash() {
       noun="window"
       squeegee
       hint="Rinse off the grime, soap the bird mess, then squeegee it dry. Q or 1–3 switches tools, [ ] changes size."
+      touchHint="Rinse off the grime, soap the bird mess, then squeegee it dry. Switch tools and sizes below."
     />
   );
 }

@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GameShell, ShellButton } from "@/components/GameShell";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GameShell } from "@/components/GameShell";
 import type { GameStatsKey } from "@/lib/stats";
 import { useCanvas } from "@/lib/useCanvas";
 import { usePointerStroke } from "@/lib/usePointerStroke";
@@ -20,8 +20,11 @@ const TOOL_LABELS: Record<Tool, string> = { water: "Water", soap: "Soap", squeeg
 
 const DEFAULT_HINT =
   "Drag to spray (or tap Space). [ ] change nozzle, Q swaps water and soap. Heavy stains need soap to fully lift.";
+const DEFAULT_TOUCH_HINT = "Drag to spray. Heavy stains need soap to fully lift: pick Soap below, then rinse with Water.";
 
 const NOZZLE_LABELS: Record<Nozzle, string> = { small: "S", medium: "M", large: "L" };
+const NOZZLE_NAMES: Record<Nozzle, string> = { small: "Small nozzle", medium: "Medium nozzle", large: "Large nozzle" };
+const NOZZLE_DOT: Record<Nozzle, number> = { small: 5, medium: 9, large: 13 };
 
 const iconProps = {
   viewBox: "0 0 24 24",
@@ -48,13 +51,25 @@ type WasherGameProps = {
   /** Offer the squeegee, for surfaces that must be wiped dry to finish. */
   squeegee?: boolean;
   hint?: string;
+  /** Hint for touch devices, which have no keyboard shortcuts. */
+  touchHint?: string;
 };
 
-export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squeegee = false, hint = DEFAULT_HINT }: WasherGameProps) {
+export function WasherGame({
+  title,
+  surfaces,
+  statsKey,
+  noun,
+  soap = true,
+  squeegee = false,
+  hint = DEFAULT_HINT,
+  touchHint = DEFAULT_TOUCH_HINT,
+}: WasherGameProps) {
   const [progress, setProgress] = useState(0);
   const [doneSurface, setDoneSurface] = useState<Surface | null>(null);
   const [nozzle, setNozzle] = useState<Nozzle>("medium");
   const [tool, setTool] = useState<Tool>("water");
+  const [spraying, setSpraying] = useState(false);
   const engineRef = useRef<PowerWasherEngine | null>(null);
 
   const engine = () =>
@@ -68,9 +83,15 @@ export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squee
   const { release } = usePointerStroke(canvasRef, {
     spacing: 4,
     toggleKey: "Space",
-    onStart: (p) => engine().start(p),
+    onStart: (p) => {
+      engine().start(p);
+      setSpraying(true);
+    },
     onMove: (points, current) => engine().move(points, current),
-    onEnd: () => engine().end(),
+    onEnd: () => {
+      engine().end();
+      setSpraying(false);
+    },
     onHover: (p) => engine().hover(p),
     onLeave: () => engine().leave(),
   });
@@ -86,7 +107,6 @@ export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squee
   useEffect(() => engineRef.current?.setNozzle(nozzle), [nozzle]);
   useEffect(() => engineRef.current?.setTool(tool), [tool]);
 
-  const nozzleIndex = NOZZLES.indexOf(nozzle);
   const stepNozzle = (delta: number) =>
     setNozzle((n) => NOZZLES[Math.min(NOZZLES.length - 1, Math.max(0, NOZZLES.indexOf(n) + delta))]);
   const tools = useMemo<Tool[]>(
@@ -110,6 +130,7 @@ export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squee
 
   const next = () => {
     release();
+    setSpraying(false);
     engine().newLevel();
     setDoneSurface(null);
   };
@@ -119,53 +140,107 @@ export function WasherGame({ title, surfaces, statsKey, noun, soap = true, squee
       title={title}
       progress={progress}
       hint={hint}
+      touchHint={touchHint}
       onNew={next}
       newLabel={`New ${noun}`}
       completion={doneSurface ? { ...DONE[doneSurface], action: `Next ${noun}` } : null}
-      actions={
-        <>
+      dock={
+        <div
+          className={`flex items-center gap-1.5 rounded-full bg-white/85 p-1.5 shadow-sm backdrop-blur transition-opacity duration-300 ${spraying ? "opacity-40" : ""}`}
+        >
           {tools.length > 1 && (
-            <ShellButton onClick={cycleTool} label={TOOL_LABELS[tool]}>
-              {tool === "water" ? (
-                <svg {...iconProps}>
-                  <path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z" />
-                </svg>
-              ) : tool === "soap" ? (
-                <svg {...iconProps}>
-                  <circle cx="9" cy="14" r="5" />
-                  <circle cx="17" cy="8" r="3" />
-                  <circle cx="18" cy="17" r="2" />
-                </svg>
-              ) : (
-                <svg {...iconProps}>
-                  <rect x="3" y="4" width="18" height="5" rx="1.5" />
-                  <path d="M12 9v11" />
-                </svg>
-              )}
-            </ShellButton>
+            <>
+              <div role="radiogroup" aria-label="Tool" className="flex items-center gap-1">
+                {tools.map((t, i) => (
+                  <DockButton key={t} active={tool === t} onClick={() => setTool(t)} label={TOOL_LABELS[t]} title={`${TOOL_LABELS[t]} (${i + 1})`}>
+                    <ToolIcon tool={t} />
+                  </DockButton>
+                ))}
+              </div>
+              <div aria-hidden className="mx-0.5 h-7 w-px bg-neutral-300" />
+            </>
           )}
-          <div className="flex items-center gap-1">
-            <ShellButton onClick={() => stepNozzle(-1)} label="Smaller nozzle" iconOnly disabled={nozzleIndex === 0}>
-              <svg {...iconProps}>
-                <path d="M5 12h14" />
-              </svg>
-            </ShellButton>
-            <div
-              className="grid h-10 min-w-10 place-items-center rounded-full bg-white/85 px-3 font-mono text-sm font-semibold text-neutral-800 shadow-sm backdrop-blur"
-              title={`Nozzle: ${nozzle}`}
-            >
-              {NOZZLE_LABELS[nozzle]}
-            </div>
-            <ShellButton onClick={() => stepNozzle(1)} label="Bigger nozzle" iconOnly disabled={nozzleIndex === NOZZLES.length - 1}>
-              <svg {...iconProps}>
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </ShellButton>
+          <div role="radiogroup" aria-label="Nozzle size" className="flex items-center gap-1">
+            {NOZZLES.map((n) => (
+              <DockButton
+                key={n}
+                active={nozzle === n}
+                onClick={() => setNozzle(n)}
+                label={NOZZLE_LABELS[n]}
+                ariaLabel={NOZZLE_NAMES[n]}
+                title={`${NOZZLE_NAMES[n]} ([ ])`}
+                compact
+              >
+                <span className="grid size-5 place-items-center">
+                  <span className="rounded-full bg-current" style={{ width: NOZZLE_DOT[n], height: NOZZLE_DOT[n] }} />
+                </span>
+              </DockButton>
+            ))}
           </div>
-        </>
+        </div>
       }
     >
       <canvas ref={canvasRef} className="block h-full w-full cursor-none touch-none" />
     </GameShell>
+  );
+}
+
+function DockButton({
+  active,
+  onClick,
+  label,
+  ariaLabel,
+  title,
+  compact = false,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  label: string;
+  ariaLabel?: string;
+  title: string;
+  compact?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      aria-label={ariaLabel ?? label}
+      title={title}
+      onClick={onClick}
+      className={`flex h-12 flex-col items-center justify-center gap-0.5 rounded-full text-[10px] leading-none font-semibold transition active:scale-95 sm:h-10 sm:flex-row sm:gap-1.5 sm:text-sm ${
+        compact ? "w-11 sm:w-auto sm:px-3" : "min-w-14 px-2 sm:px-3.5"
+      } ${active ? "bg-neutral-900 text-white shadow-sm" : "text-neutral-700 hover:bg-white"}`}
+    >
+      {children}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+function ToolIcon({ tool }: { tool: Tool }) {
+  if (tool === "water") {
+    return (
+      <svg {...iconProps}>
+        <path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z" />
+      </svg>
+    );
+  }
+  if (tool === "soap") {
+    return (
+      <svg {...iconProps}>
+        <circle cx="9" cy="14" r="5" />
+        <circle cx="17" cy="8" r="3" />
+        <circle cx="18" cy="17" r="2" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...iconProps}>
+      <rect x="3" y="4" width="18" height="5" rx="1.5" />
+      <path d="M12 9v11" />
+    </svg>
   );
 }

@@ -1,4 +1,4 @@
-import { chime, NoiseVoice } from "@/lib/audio";
+import { chime, lift, NoiseVoice, pop } from "@/lib/audio";
 import { CoverageSampler } from "@/lib/coverage";
 import { buzz } from "@/lib/haptics";
 import { drawStar, Particles } from "@/lib/particles";
@@ -32,6 +32,28 @@ const WET_ALPHA = 0.1;
 const WET_OPACITY = 0.5;
 const BLADE_DEPTH = 10;
 const MAX_DRIPS = 60;
+/** Sampler cells per side of a block; a pop plays as each block's last ingrained residue lifts. */
+const RESIDUE_BLOCK = 8;
+
+type Material = "stone" | "wood" | "metal" | "glass";
+
+/** How spray sounds on each material: hiss pitch scale, rumble cutoff, and a resonant "body" band. */
+const SPRAY_TONES: Record<Material, { hiss: number; rumble: number; body: number; q: number; level: number }> = {
+  stone: { hiss: 1, rumble: 260, body: 700, q: 0.9, level: 0.05 },
+  wood: { hiss: 0.85, rumble: 200, body: 420, q: 1.4, level: 0.06 },
+  metal: { hiss: 1.2, rumble: 320, body: 3100, q: 5, level: 0.03 },
+  glass: { hiss: 1.4, rumble: 380, body: 5200, q: 8, level: 0.022 },
+};
+
+/** Material under the spray, on the surface itself and on the background around it. */
+const MATERIALS: Record<Surface, { on: Material; off: Material }> = {
+  brick: { on: "stone", off: "stone" },
+  decking: { on: "wood", off: "wood" },
+  paving: { on: "stone", off: "stone" },
+  chalk: { on: "stone", off: "stone" },
+  car: { on: "metal", off: "stone" },
+  window: { on: "glass", off: "stone" },
+};
 
 type Options = {
   surfaces: Surface[];
@@ -66,6 +88,7 @@ export class PowerWasherEngine {
   private done = false;
   private dirtyCells: number[] = [];
   private residueCells: number[] = [];
+  private residueBlocks = new Set<number>();
   private stuckT = 0;
   private hintAlpha = 0;
   /** Dirt progress before any squeegee scaling, so hints kick in at the same point on every surface. */
@@ -96,6 +119,7 @@ export class PowerWasherEngine {
 
   private hiss = new NoiseVoice("bandpass", 2200, 0.6);
   private rumble = new NoiseVoice("lowpass", 260, 0.7);
+  private body = new NoiseVoice("bandpass", 700, 0.9);
 
   constructor(private cb: Options) {
     this.surface = pick(Math.random, cb.surfaces);
@@ -213,6 +237,7 @@ export class PowerWasherEngine {
     this.progress = 0;
     this.dirtyCells = [];
     this.residueCells = [];
+    this.residueBlocks = new Set();
     this.stuckT = 0;
     this.hintAlpha = 0;
     this.nearlyClean = false;
@@ -252,6 +277,7 @@ export class PowerWasherEngine {
   dispose() {
     this.hiss.dispose();
     this.rumble.dispose();
+    this.body.dispose();
   }
 
   private spray(p: Point, strength: number) {
@@ -537,16 +563,28 @@ export class PowerWasherEngine {
     this.moved = 0;
     const on = this.spraying && this.active;
     const fast = Math.min(this.speed / 1500, 1);
+    const tone = SPRAY_TONES[this.material()];
     if (this.tool === "squeegee") {
       this.hiss.set({ gain: on ? fast * 0.05 : 0, frequency: 2600 + fast * 1800 });
       this.rumble.set({ gain: 0 });
+      // A faint rubbery squeak as the blade drags across the glass.
+      this.body.set({ gain: on ? fast * 0.025 : 0, frequency: 1500 + fast * 900, q: 9 });
     } else if (this.tool === "soap") {
-      this.hiss.set({ gain: on ? 0.05 + fast * 0.03 : 0, frequency: 900 + fast * 600 });
-      this.rumble.set({ gain: on ? 0.04 : 0 });
+      this.hiss.set({ gain: on ? 0.05 + fast * 0.03 : 0, frequency: (900 + fast * 600) * tone.hiss });
+      this.rumble.set({ gain: on ? 0.04 : 0, frequency: tone.rumble });
+      this.body.set({ gain: on ? tone.level * 0.4 : 0, frequency: tone.body * 0.8, q: tone.q });
     } else {
-      this.hiss.set({ gain: on ? 0.09 + fast * 0.07 : 0, frequency: 1700 + fast * 1600 });
-      this.rumble.set({ gain: on ? 0.14 : 0 });
+      this.hiss.set({ gain: on ? 0.09 + fast * 0.07 : 0, frequency: (1700 + fast * 1600) * tone.hiss });
+      this.rumble.set({ gain: on ? 0.14 : 0, frequency: tone.rumble });
+      this.body.set({ gain: on ? tone.level * (1 + fast * 0.5) : 0, frequency: tone.body, q: tone.q });
     }
+  }
+
+  private material(): Material {
+    const { on, off } = MATERIALS[this.surface];
+    if (on === off || !this.nozzle || !this.mask || !this.maskPath) return on;
+    const { dpr } = this.size;
+    return this.mask.ctx.isPointInPath(this.maskPath, this.nozzle.x * dpr, this.nozzle.y * dpr) ? on : off;
   }
 
   private measure() {
@@ -556,6 +594,7 @@ export class PowerWasherEngine {
     this.sampler.measure([this.ingrained!.canvas], CLEAN_ALPHA, mask, this.residueCells);
     const raw = this.sampler.measure(this.dirtLayers(), CLEAN_ALPHA, mask, this.dirtyCells);
     let p = clamp((raw - this.baseline) / (1 - this.baseline), 0, 1);
+    this.popClearedResidue();
     if (this.residueCells.length) p = Math.min(p, RESIDUE_PROGRESS_CAP);
     else if (this.dirtyCells.length) p = Math.min(p, 0.999);
     this.nearlyClean = p >= HINT_FROM;
@@ -572,6 +611,27 @@ export class PowerWasherEngine {
       this.stuckT = 0;
     }
     if (!this.dirtyCells.length && !this.wetCells.length) this.finish();
+  }
+
+  private popClearedResidue() {
+    const { cols } = this.sampler;
+    const blocks = new Set<number>();
+    for (const i of this.residueCells) {
+      blocks.add(Math.floor(Math.floor(i / cols) / RESIDUE_BLOCK) * cols + Math.floor((i % cols) / RESIDUE_BLOCK));
+    }
+    let cleared = 0;
+    for (const b of this.residueBlocks) if (!blocks.has(b)) cleared++;
+    const hadResidue = this.residueBlocks.size > 0;
+    this.residueBlocks = blocks;
+    if (!cleared) return;
+    if (hadResidue && !blocks.size) {
+      // The completion chime covers it if this was the last of the dirt.
+      if (this.dirtyCells.length) lift();
+      buzz(12);
+      return;
+    }
+    for (let k = 0; k < Math.min(cleared, 3); k++) pop({ delay: k * 0.09, pitch: range(Math.random, 0.85, 1.25), level: 0.8 });
+    buzz(6);
   }
 
   private dirtLayers() {

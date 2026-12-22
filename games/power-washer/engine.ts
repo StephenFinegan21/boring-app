@@ -15,6 +15,8 @@ export type Tool = "water" | "soap" | "squeegee";
 
 export const NOZZLES: Nozzle[] = ["small", "medium", "large"];
 const NOZZLE_SCALE: Record<Nozzle, number> = { small: 0.6, medium: 1, large: 1.6 };
+/** Soap covers a wider patch than the water jet, so suds go on faster than they rinse off. */
+const SOAP_RADIUS_SCALE = 1.5;
 const SOAP_CELL = 16;
 
 export const GROUND_SURFACES: Surface[] = ["brick", "decking", "paving"];
@@ -127,6 +129,15 @@ export class PowerWasherEngine {
 
   private get radius() {
     return clamp(Math.min(this.size.width, this.size.height) * 0.05, 20, 42) * NOZZLE_SCALE[this.nozzleSize];
+  }
+
+  private get soapRadius() {
+    return this.radius * SOAP_RADIUS_SCALE;
+  }
+
+  /** Radius of the current spray tool, so the lance ring matches what actually lands. */
+  private get sprayRadius() {
+    return this.tool === "soap" ? this.soapRadius : this.radius;
   }
 
   private get bladeWidth() {
@@ -305,7 +316,7 @@ export class PowerWasherEngine {
 
   private spraySoap(p: Point, strength: number) {
     if (!this.foam) return;
-    const r = this.radius;
+    const r = this.soapRadius;
     this.eachSoapCell(p, r, (i, f) => {
       this.soapGrid[i] = Math.min(1, this.soapGrid[i] + 0.12 * strength * (0.4 + f));
     });
@@ -757,7 +768,7 @@ export class PowerWasherEngine {
   }
 
   private spawnBubbles(p: Point, dt: number) {
-    const r = this.radius;
+    const r = this.soapRadius;
     const n = Math.ceil(dt * 40);
     for (let i = 0; i < n; i++) {
       const a = Math.random() * TAU;
@@ -780,7 +791,7 @@ export class PowerWasherEngine {
   private drawLance(ctx: CanvasRenderingContext2D) {
     const { width: w, height: h } = this.size;
     const p = this.nozzle!;
-    const r = this.radius;
+    const r = this.sprayRadius;
 
     const glow = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 1.2);
     glow.addColorStop(0, `rgba(255,255,255,${this.spraying ? 0.35 : 0.1})`);

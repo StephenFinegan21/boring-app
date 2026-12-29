@@ -1,6 +1,7 @@
 "use client";
 
 import { RefObject, useEffect, useRef } from "react";
+import { isLeftEdgeTouch } from "@/lib/touchEdge";
 
 export type Point = { x: number; y: number };
 
@@ -76,6 +77,11 @@ export function usePointerStroke(canvasRef: RefObject<HTMLCanvasElement | null>,
     const onDown = (e: PointerEvent) => {
       if (activeId !== null || toggled) return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
+      // On touch, refuse strokes that begin in the left-edge back-gesture zone.
+      if (e.pointerType !== "mouse" && isLeftEdgeTouch(e.clientX)) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       activeId = e.pointerId;
       try {

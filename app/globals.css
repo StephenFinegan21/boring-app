@@ -5,6 +5,27 @@
   --foreground: #2b2a26;
   --muted: #7b766b;
   --card: #fffdf8;
+  /* Shared with lib/touchEdge.ts — keep values in sync. */
+  --touch-left-gap: 28px;
+  --touch-left-block: 25px;
+}
+
+/*
+ * Touch / coarse-pointer only: inset the playable canvas from the left so cleaning
+ * never starts under the browser back-gesture zone, and disable horizontal overscroll
+ * navigation (Chrome/Android). Desktop mouse layout is unchanged.
+ */
+@media (hover: none) and (pointer: coarse) {
+  .game-shell {
+    overscroll-behavior-x: none;
+  }
+
+  .game-play-area {
+    padding-left: max(var(--touch-left-gap), env(safe-area-inset-left, 0px));
+    box-sizing: border-box;
+    /* Match the shell so the gap reads as intentional framing, not a cropped bug. */
+    background: #171717;
+  }
 }
 
 @theme inline {

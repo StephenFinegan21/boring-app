@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { type Ambience, AMBIENCES, setAmbience, setAmbienceActive, setMuted, unlockAudio, useAmbience, useMuted } from "@/lib/audio";
 import { addSeconds, flushStats } from "@/lib/stats";
+import { useTouchEdgeGuard } from "@/lib/touchEdge";
 import { useTouch } from "@/lib/useTouch";
 
 type Completion = { title: string; subtitle?: string; action: string };
@@ -31,6 +32,8 @@ export function GameShell({ title, children, progress, hint, touchHint, completi
   const touch = useTouch();
   const shownHint = touch && touchHint ? touchHint : hint;
   const [hintVisible, setHintVisible] = useState(Boolean(shownHint));
+  const shellRef = useRef<HTMLDivElement>(null);
+  useTouchEdgeGuard(shellRef);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -66,13 +69,15 @@ export function GameShell({ title, children, progress, hint, touchHint, completi
 
   return (
     <div
-      className="fixed inset-0 overflow-hidden bg-neutral-900 select-none"
+      ref={shellRef}
+      className="game-shell fixed inset-0 overflow-hidden bg-neutral-900 select-none"
       onPointerDownCapture={() => {
         unlockAudio();
         setHintVisible(false);
       }}
     >
-      <div className="absolute inset-0">{children}</div>
+      {/* On touch, left padding keeps the canvas (and all dirt) clear of the back-swipe edge. */}
+      <div className="game-play-area absolute inset-0">{children}</div>
 
       <header className="pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 p-3 sm:p-4">
         <Link

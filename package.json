@@ -11,7 +11,7 @@
     "stamp-sw": "node scripts/stamp-sw-cache-version.mjs"
   },
   "dependencies": {
-    "next": "16.5.2",
+    "next": "16.5.3",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -21,7 +21,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^10",
-    "eslint-config-next": "16.5.2",
+    "eslint-config-next": "16.5.3",
     "tailwindcss": "4.3.5",
     "typescript": "^5"
   }

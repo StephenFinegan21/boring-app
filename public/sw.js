@@ -5,12 +5,14 @@
  * - /_next/static/* hashed assets: cache-first (immutable filenames)
  * - Icons / manifest: stale-while-revalidate
  *
- * CACHE_VERSION is bumped whenever this file changes. Because /sw.js is served
- * with Cache-Control: no-store, new deploys activate a fresh worker and the
+ * CACHE_VERSION is injected at build time by scripts/stamp-sw-cache-version.mjs
+ * (Vercel commit SHA → GitHub SHA → local git SHA → timestamp). The committed
+ * placeholder is "boring-pwa-dev". Because /sw.js is served with
+ * Cache-Control: no-store, new deploys activate a fresh worker and the
  * activate handler deletes any previous boring-*- caches.
  */
 
-const CACHE_VERSION = "boring-pwa-v1";
+const CACHE_VERSION = "boring-pwa-dev";
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 const STATIC_CACHE = `${CACHE_VERSION}-static`;

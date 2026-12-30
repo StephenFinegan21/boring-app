@@ -3,11 +3,18 @@
 import Link from "next/link";
 import { ReactNode, useEffect, useRef, useState } from "react";
 import { type Ambience, AMBIENCES, setAmbience, setAmbienceActive, setMuted, unlockAudio, useAmbience, useMuted } from "@/lib/audio";
+import { type BeforeAfterPair, shareOrDownloadBeforeAfter } from "@/lib/beforeAfter";
 import { addSeconds, flushStats } from "@/lib/stats";
 import { useTouchEdgeGuard } from "@/lib/touchEdge";
 import { useTouch } from "@/lib/useTouch";
 
-type Completion = { title: string; subtitle?: string; action: string };
+type Completion = {
+  title: string;
+  subtitle?: string;
+  action: string;
+  /** Quiet secondary action: share or download a before/after PNG. */
+  beforeAfter?: BeforeAfterPair | null;
+};
 
 /** How long the finished surface is left uncovered before the completion card rises. */
 const ADMIRE_MS = 1100;
@@ -129,11 +136,24 @@ export function GameShell({ title, children, progress, hint, touchHint, completi
 
 function CompletionLayer({ completion, onNew }: { completion: Completion; onNew?: () => void }) {
   const [phase, setPhase] = useState<"admire" | "card" | "hidden">("admire");
+  const [sharing, setSharing] = useState(false);
 
   useEffect(() => {
     const id = setTimeout(() => setPhase((p) => (p === "admire" ? "card" : p)), ADMIRE_MS);
     return () => clearTimeout(id);
   }, []);
+
+  const share = async () => {
+    if (!completion.beforeAfter || sharing) return;
+    setSharing(true);
+    try {
+      await shareOrDownloadBeforeAfter(completion.beforeAfter);
+    } catch {
+      // Encoding failures stay quiet — the card should stay calm.
+    } finally {
+      setSharing(false);
+    }
+  };
 
   if (phase === "admire") return null;
 
@@ -179,6 +199,16 @@ function CompletionLayer({ completion, onNew }: { completion: Completion; onNew?
         >
           {completion.action}
         </button>
+        {completion.beforeAfter && (
+          <button
+            type="button"
+            onClick={share}
+            disabled={sharing}
+            className="mt-3 text-sm text-neutral-500 transition hover:text-neutral-800 disabled:opacity-50"
+          >
+            {sharing ? "Preparing…" : "Share before & after"}
+          </button>
+        )}
         <div className="mt-3 flex items-center justify-center gap-4 text-sm text-neutral-500">
           <button type="button" onClick={() => setPhase("hidden")} className="hover:text-neutral-800">
             Admire it

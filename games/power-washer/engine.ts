@@ -36,6 +36,17 @@ const BLADE_DEPTH = 10;
 const MAX_DRIPS = 60;
 /** Sampler cells per side of a block; a pop plays as each block's last ingrained residue lifts. */
 const RESIDUE_BLOCK = 8;
+/** Longest edge of stored before/after bitmaps — keeps memory light without looking soft. */
+const SNAP_MAX_EDGE = 720;
+
+export const SURFACE_LABELS: Record<Surface, string> = {
+  brick: "Brick",
+  decking: "Decking",
+  paving: "Paving",
+  car: "Car",
+  chalk: "Pavement chalk",
+  window: "Window",
+};
 
 type Material = "stone" | "wood" | "metal" | "glass";
 
@@ -111,6 +122,11 @@ export class PowerWasherEngine {
   private soapGrid = new Float32Array(0);
   private soapCols = 0;
   private soapRows = 0;
+
+  /** Scaled dirty frame, taken once the surface is generated. */
+  private beforeSnap: HTMLCanvasElement | null = null;
+  /** Scaled clean frame, taken after the completion sweep settles. */
+  private afterSnap: HTMLCanvasElement | null = null;
 
   private nozzleSize: Nozzle = "medium";
   private tool: Tool = "water";
@@ -257,7 +273,59 @@ export class PowerWasherEngine {
     this.done = false;
     this.dirty = false;
     this.particles.clear();
+    this.afterSnap = null;
+    this.beforeSnap = this.snapFrame(true);
     this.cb.onProgress(0);
+  }
+
+  /** Scaled before/after bitmaps for the share card, once both exist. */
+  getBeforeAfter(): { before: HTMLCanvasElement; after: HTMLCanvasElement; surfaceLabel: string } | null {
+    if (!this.beforeSnap || !this.afterSnap) return null;
+    return { before: this.beforeSnap, after: this.afterSnap, surfaceLabel: SURFACE_LABELS[this.surface] };
+  }
+
+  /**
+   * Instantly clear dirt and finish — localhost testing only.
+   * Exposed so Playwright can reach a completion card without a full wash.
+   */
+  forceComplete() {
+    if (!this.grime || !this.stubborn || !this.ingrained || !this.foam || this.done || this.fadeT >= 0) return;
+    for (const layer of [this.grime, this.stubborn, this.ingrained, this.foam, this.wet]) {
+      if (!layer) continue;
+      layer.ctx.save();
+      layer.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      layer.ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
+      layer.ctx.restore();
+    }
+    this.soapGrid.fill(0);
+    this.drips = [];
+    this.dirtyCells = [];
+    this.residueCells = [];
+    this.wetCells = [];
+    this.residueBlocks = new Set();
+    this.finish();
+  }
+
+  /** Draw the playfield without lance, hints, particles or sparkles, scaled down for storage. */
+  private snapFrame(includeDirt: boolean): HTMLCanvasElement | null {
+    if (!this.clean || !this.grime || !this.stubborn || !this.ingrained) return null;
+    const { width, height } = this.size;
+    if (width < 1 || height < 1) return null;
+    const scale = Math.min(1, SNAP_MAX_EDGE / Math.max(width, height));
+    const tw = Math.max(1, Math.round(width * scale));
+    const th = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(this.clean.canvas, 0, 0, tw, th);
+    if (includeDirt) {
+      ctx.drawImage(this.grime.canvas, 0, 0, tw, th);
+      ctx.drawImage(this.ingrained.canvas, 0, 0, tw, th);
+      ctx.drawImage(this.stubborn.canvas, 0, 0, tw, th);
+    }
+    return canvas;
   }
 
   start(p: Point) {
@@ -742,6 +810,8 @@ export class PowerWasherEngine {
 
     if (t >= SPARKLE_SECONDS) {
       this.sparkleT = -1;
+      // Capture the spotless surface after the sweep, before the completion card appears.
+      this.afterSnap = this.snapFrame(false);
       this.cb.onComplete(this.surface);
     }
   }

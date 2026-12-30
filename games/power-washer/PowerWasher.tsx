@@ -67,13 +67,19 @@ export function WasherGame({
 }: WasherGameProps) {
   const [progress, setProgress] = useState(0);
   const [doneSurface, setDoneSurface] = useState<Surface | null>(null);
+  const [beforeAfter, setBeforeAfter] = useState<ReturnType<PowerWasherEngine["getBeforeAfter"]>>(null);
   const [nozzle, setNozzle] = useState<Nozzle>("medium");
   const [tool, setTool] = useState<Tool>("water");
   const [spraying, setSpraying] = useState(false);
   const engineRef = useRef<PowerWasherEngine | null>(null);
 
+  const onComplete = useCallback((surface: Surface) => {
+    setBeforeAfter(engineRef.current?.getBeforeAfter() ?? null);
+    setDoneSurface(surface);
+  }, []);
+
   const engine = () =>
-    (engineRef.current ??= new PowerWasherEngine({ surfaces, statsKey, onProgress: setProgress, onComplete: setDoneSurface }));
+    (engineRef.current ??= new PowerWasherEngine({ surfaces, statsKey, onProgress: setProgress, onComplete }));
 
   const canvasRef = useCanvas({
     onResize: (size) => engine().resize(size),
@@ -104,6 +110,16 @@ export function WasherGame({
     [],
   );
 
+  // Localhost-only hook so verification can skip a full wash.
+  useEffect(() => {
+    if (typeof window === "undefined" || window.location.hostname !== "localhost") return;
+    const api = { forceComplete: () => engineRef.current?.forceComplete() };
+    (window as unknown as { __boring?: typeof api }).__boring = api;
+    return () => {
+      delete (window as unknown as { __boring?: typeof api }).__boring;
+    };
+  }, []);
+
   useEffect(() => engineRef.current?.setNozzle(nozzle), [nozzle]);
   useEffect(() => engineRef.current?.setTool(tool), [tool]);
 
@@ -133,6 +149,7 @@ export function WasherGame({
     setSpraying(false);
     engine().newLevel();
     setDoneSurface(null);
+    setBeforeAfter(null);
   };
 
   return (
@@ -143,7 +160,7 @@ export function WasherGame({
       touchHint={touchHint}
       onNew={next}
       newLabel={`New ${noun}`}
-      completion={doneSurface ? { ...DONE[doneSurface], action: `Next ${noun}` } : null}
+      completion={doneSurface ? { ...DONE[doneSurface], action: `Next ${noun}`, beforeAfter } : null}
       dock={
         <div
           className={`flex items-center gap-1.5 rounded-full bg-white/85 p-1.5 shadow-sm backdrop-blur transition-opacity duration-300 ${spraying ? "opacity-40" : ""}`}
